@@ -172,6 +172,9 @@
 <div class="sheet" id="sheet"></div>
 <div class="toast" id="toast"></div>
 
+<script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-auth-compat.js"></script>
+<script src="admin-auth.js"></script>
 <script>
 /* =========================================================
    Agenda do Bruno — horários do dia e da semana com
@@ -211,7 +214,7 @@ function sortTimes(a,b){ return toMin(a)-toMin(b); }
 async function api(path, opts){
   const ctrl = new AbortController(); const timer = setTimeout(()=>ctrl.abort(), 15000);
   try{
-    const res = await fetch(`${DB}/${path}.json`, {...(opts||{}), signal:ctrl.signal});
+    const res = await dbFetch(`${DB}/${path}.json`, {...(opts||{}), signal:ctrl.signal});
     if(!res.ok) throw new Error('HTTP '+res.status);
     return await res.json();
   } finally { clearTimeout(timer); }
@@ -224,7 +227,7 @@ function toast(msg){
 /* ---------- dados ---------- */
 // Busca só os campos necessários de cada aluno (o cadastro completo tem as fotos e pesa ~2,4 MB)
 async function loadStudentsLight(){
-  const res = await fetch(`${DB}/ptManagerData/students.json?shallow=true`);
+  const res = await dbFetch(`${DB}/ptManagerData/students.json?shallow=true`);
   const shallow = await res.json() || {};
   const idx = Object.keys(shallow);
   const list = await Promise.all(idx.map(async i=>{
@@ -239,7 +242,7 @@ let writeSeq = 0; // muda a cada gravação: uma leitura que começou antes dela
 async function loadAdjustments(from, to){
   const q = `orderBy=${encodeURIComponent('"$key"')}&startAt=${encodeURIComponent('"'+from+'"')}&endAt=${encodeURIComponent('"'+to+'"')}`;
   const seq = writeSeq;
-  const res = await fetch(`${DB}/agendaAjustes.json?${q}`);
+  const res = await dbFetch(`${DB}/agendaAjustes.json?${q}`);
   if(!res.ok) throw new Error('HTTP '+res.status);
   const data = await res.json() || {};
   if(seq !== writeSeq) return; // houve gravação durante a leitura: descarta para não apagar o que acabou de ser salvo
@@ -470,12 +473,10 @@ function renderLogin(err){
     <div class="login"><div class="card">
       <img src="abertura-logo.png" alt="Bruno Personal Trainer">
       <h1>Agenda</h1>
-      <p>Digite sua senha de administrador.</p>
+      <p>Entre com a sua conta Google (${ADMIN_EMAIL}).</p>
       ${err ? `<div class="err">${esc(err)}</div>` : ''}
-      <input type="password" id="pass" class="in" placeholder="Senha" autocomplete="current-password" onkeydown="if(event.key==='Enter')doLogin()">
-      <button class="btn pri" id="login-btn" onclick="doLogin()">Entrar</button>
+      <button class="btn pri" id="login-btn" onclick="doLogin()">Entrar com Google</button>
     </div></div>`;
-  setTimeout(()=>{ const i = document.getElementById('pass'); if(i) i.focus(); }, 50);
 }
 
 /* ---------- navegação ---------- */
@@ -489,17 +490,12 @@ async function reloadVisible(){
 }
 
 /* ---------- login (mesma senha do admin do app) ---------- */
-function sessionOk(){ try{ return localStorage.getItem(SESSION_KEY)==='1'; }catch(e){ return false; } }
 async function doLogin(){
-  const pass = document.getElementById('pass').value;
-  const btn = document.getElementById('login-btn'); btn.disabled = true; btn.textContent = 'Entrando…';
+  const btn = document.getElementById('login-btn'); if(btn){ btn.disabled = true; btn.textContent = 'Entrando…'; }
   try{
-    const real = await api('ptManagerData/adminPassword');
-    if(pass && pass === real){
-      try{ localStorage.setItem(SESSION_KEY,'1'); }catch(e){}
-      await start();
-    } else renderLogin('Senha incorreta.');
-  }catch(e){ renderLogin('Sem conexão. Tente de novo.'); }
+    const ok = await adminGoogleLogin();
+    if(ok) await start();
+  }catch(e){ renderLogin(loginErrorText(e)); }
 }
 
 /* ---------- folha de ações ---------- */
@@ -635,7 +631,7 @@ async function start(){
 }
 
 if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
-if(sessionOk()) start(); else renderLogin();
+bootAdmin(()=>start(), ()=>renderLogin());
 </script>
 </body>
 </html>
