@@ -890,6 +890,8 @@ function normalizeData(data){
     if(typeof s.suspended !== 'boolean') s.suspended = false;
     if(typeof s.lastPaidMonth !== 'string') s.lastPaidMonth = '';
     if(typeof s.linkedStudentId !== 'string') s.linkedStudentId = '';
+    if(typeof s.billingStart !== 'string') s.billingStart = '';
+    if(typeof s.linkedPayerId !== 'string') s.linkedPayerId = '';
     if(!Array.isArray(s.fcmTokens)) s.fcmTokens = [];
     if(!Array.isArray(s.assessments)) s.assessments = s.assessments ? Object.values(s.assessments) : [];
     if(typeof s.secAnswer !== 'string') s.secAnswer = '';
@@ -1029,6 +1031,9 @@ let showChangePassModal = false;
 let showStudentChangePassModal = false;
 let showGeneralSchedule = false;
 let showReserveList = false;
+let showWeeklyList = false;
+let billStartInput = '';      // data digitada em "Recomeçar a cobrança"
+let modalCharge = false;      // falta marcada para cobrar
 let showNewReserveModal = false;
 let editingReserveId = null;
 let showMarkAvailableModal = false;
@@ -1104,13 +1109,22 @@ function buildWhatsappNumber(raw){
 }
 
 function whatsappChargeLink(student){
-  if(student.suspended || student.paymentType==='gratuito') return null;
+  if(student.suspended && !student.linkedStudentId) return null;
+  if(isPaidByOther(student)) return null; // a cobrança vai para o responsável
   const number = buildWhatsappNumber(student.whatsapp);
   if(!number) return null;
-  const suggested = calcSuggestedPayment(student);
-  if(suggested.total<=0) return null;
+  const g = groupCharge(student);
+  if(g.total<=0) return null;
   const firstName = student.name.split(' ')[0];
-  const msg = `Olá ${firstName}! Passando para lembrar do pagamento do seu plano ${student.paymentType} na Bruno Personal Trainer. Valor: ${money(suggested.total)}. Qualquer dúvida, é só chamar por aqui. Obrigado! 💪`;
+  let detalhe;
+  if(g.parts.length > 1){
+    detalhe = g.parts.map(p=>`${p.name}: ${money(p.amount)}`).join(' + ') + `. Total: ${money(g.total)}`;
+  } else {
+    const p = g.parts[0];
+    const junto = p.name!==firstName ? ` (${p.name})` : '';
+    detalhe = p.label==='aulas em aberto' ? `Valor em aberto${junto}: ${money(g.total)}` : `Valor do plano mensal${junto}: ${money(g.total)}`;
+  }
+  const msg = `Olá ${firstName}! Passando para lembrar do pagamento na Bruno Personal Trainer. ${detalhe}. Qualquer dúvida, é só chamar por aqui. Obrigado! 💪`;
   return `https://wa.me/${number}?text=${encodeURIComponent(msg)}`;
 }
 
@@ -1134,78 +1148,124 @@ function getBillingGroup(student){
   return { trainings, payments, linked };
 }
 
-function weeklyOwedByAttendance(student, throughDate){
-  // Soma, semana por semana já ENCERRADA (sábado já passou), o valor real devido:
-  // (quantidade de treinos "Comigo"/"Reposição" registrados naquela semana) × valor por aula.
-  // Assim, faltas do personal reduzem o valor da semana e aulas extras aumentam.
-  // Se o aluno estiver vinculado a outro (ex: casal), soma treinos/pagamentos dos dois.
-  const { trainings, payments } = getBillingGroup(student);
-  const billable = t => t.type==='comigo' || t.type==='reposicao';
-  const trainingDates = trainings.filter(billable).map(t=>t.date).filter(Boolean);
-  const paymentDates = payments.map(p=>p.date).filter(Boolean);
-  const allDates = [...trainingDates, ...paymentDates].sort();
-  if(allDates.length===0) return 0;
-  const startDate = parseISO(allDates[0]);
-  let weekStart = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate());
-  const dow = weekStart.getDay(); // 0=Dom..6=Sáb
-  const diffToMonday = (dow===0) ? -6 : (1-dow);
-  weekStart.setDate(weekStart.getDate()+diffToMonday);
-  let totalOwed = 0;
-  while(weekStart <= throughDate){
-    const weekEnd = new Date(weekStart); weekEnd.setDate(weekEnd.getDate()+5); // sábado da semana
-    if(weekEnd > throughDate) break; // semana ainda não terminou — não cobra ainda
-    const wStartISO = toISO(weekStart), wEndISO = toISO(weekEnd);
-    const sessionsThisWeek = trainingDates.filter(d=>d>=wStartISO && d<=wEndISO).length;
-    totalOwed += sessionsThisWeek * Number(student.paymentValue||0);
-    weekStart.setDate(weekStart.getDate()+7);
+// Quem paga a conta do grupo vinculado (pai, marido...). Sem responsável definido,
+// cada um responde pela conta e os dois mostram a soma.
+function billingPayer(student){
+  const linked = student.linkedStudentId ? findStudent(student.linkedStudentId) : null;
+  if(linked && student.linkedPayerId === linked.id) return linked;
+  return student;
+}
+function isPaidByOther(student){ return billingPayer(student).id !== student.id; }
+
+// Valor a cobrar AGORA do grupo inteiro, já somado, com a parte de cada um.
+// Semanal: saldo em aberto (já é dos dois juntos). Mensal: mensalidade de cada um.
+function groupCharge(student){
+  const { linked } = getBillingGroup(student);
+  const members = [student, ...(linked ? [linked] : [])];
+  const cobravel = m => !m.suspended && m.paymentType!=='gratuito';
+  const parts = [];
+  const semanais = members.filter(m=>cobravel(m) && m.paymentType==='semanal');
+  if(semanais.length){
+    const debt = weeklyDebt(semanais[0]);
+    if(debt > 0) parts.push({ name: semanais.map(m=>m.name.split(' ')[0]).join(' e '), label:'aulas em aberto', amount: debt });
   }
-  const totalDiscount = payments.reduce((s,p)=>s+Number(p.discount||0), 0);
-  return Math.max(0, totalOwed - totalDiscount);
+  members.filter(m=>cobravel(m) && m.paymentType==='mensal').forEach(m=>{
+    const sug = calcSuggestedPayment(m);
+    if(sug.total > 0) parts.push({ name: m.name.split(' ')[0], label:`mensalidade (${sug.count} aula${sug.count===1?'':'s'})`, amount: sug.total });
+  });
+  return { parts, total: parts.reduce((a,p)=>a+p.amount, 0), linked };
+}
+// Caixa "Total a cobrar" mostrada no Financeiro quando há aluno vinculado.
+function groupChargeHtml(student){
+  const g = groupCharge(student);
+  if(!g.linked) return '';
+  const payer = billingPayer(student);
+  const quem = isPaidByOther(student)
+    ? `Quem paga: <a href="#" onclick="event.preventDefault();selectStudent('${payer.id}')" style="color:var(--blue);font-weight:700;text-decoration:underline;">${payer.name}</a>`
+    : (student.linkedPayerId===student.id ? `${student.name.split(' ')[0]} paga também por ${g.linked.name}` : `Conta junto com ${g.linked.name}`);
+  const linhas = g.parts.map(p=>`<div style="display:flex;justify-content:space-between;gap:10px;font-size:12px;color:var(--text-soft);margin-top:3px;"><span>${p.name} · ${p.label}</span><b>${money(p.amount)}</b></div>`).join('');
+  return `<div style="margin-top:12px;padding:10px 12px;background:var(--surface-2);border:1.5px solid var(--blue);border-radius:10px;">
+    <div style="font-size:11.5px;color:var(--blue);font-weight:700;">🔗 ${quem}</div>
+    ${g.parts.length ? `${linhas}<div style="display:flex;justify-content:space-between;gap:10px;font-size:14px;font-weight:700;color:var(--text);margin-top:6px;padding-top:6px;border-top:1px solid var(--border);"><span>Total a cobrar</span><span>${money(g.total)}</span></div>` : `<div style="font-size:12px;color:var(--green);font-weight:600;margin-top:4px;">Nada a cobrar agora.</div>`}
+  </div>`;
 }
 
-function lastPaidOffWeek(student, throughDate){
-  // Percorre semana por semana (mais antiga pra mais nova) somando o valor devido
-  // (mesma lógica de weeklyOwedByAttendance), e descobre até qual semana o total
-  // pago já cobre. Retorna a segunda e a sexta-feira dessa última semana quitada.
-  // Se vinculado a outro aluno, soma treinos/pagamentos dos dois.
-  const { trainings, payments } = getBillingGroup(student);
-  const billable = t => t.type==='comigo' || t.type==='reposicao';
-  const trainingDates = trainings.filter(billable).map(t=>t.date).filter(Boolean);
-  const paymentDates = payments.map(p=>p.date).filter(Boolean);
-  const allDates = [...trainingDates, ...paymentDates].sort();
-  if(allDates.length===0) return null;
-  const startDate = parseISO(allDates[0]);
-  let weekStart = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate());
-  const dow = weekStart.getDay();
-  const diffToMonday = (dow===0) ? -6 : (1-dow);
-  weekStart.setDate(weekStart.getDate()+diffToMonday);
+// Aula que entra na cobrança: "Comigo", "Reposição" ou falta marcada para cobrar.
+function isBillableTraining(t){
+  return t.type==='comigo' || t.type==='reposicao' || (t.type==='falta' && t.charge===true);
+}
 
+// Data a partir da qual a cobrança semanal é contada ('' = desde o primeiro registro).
+// Treinos e pagamentos anteriores continuam no histórico, mas ficam fora da conta.
+function billingStartOf(student){
+  const { linked } = getBillingGroup(student);
+  const a = student.billingStart || '', b = linked ? (linked.billingStart || '') : '';
+  return a > b ? a : b;
+}
+
+// Sugestão de data para recomeçar: a segunda desta semana; no sábado/domingo,
+// a próxima segunda (a semana que acabou fica de fora, e o saldo zera na hora).
+function defaultBillingStart(){
+  const m = getMonday(today);
+  if(today.getDay()===6 || today.getDay()===0) m.setDate(m.getDate()+7);
+  return toISO(m);
+}
+
+// Conta corrente do aluno semanal, semana por semana (segunda a domingo).
+// Cada semana ENCERRADA (o sábado já chegou) deve: aulas cobradas × valor da aula.
+// O valor é o que foi gravado no treino; treinos antigos, sem valor gravado, usam o valor atual do aluno.
+// Pagamentos e descontos quitam as semanas da mais antiga para a mais nova.
+// balance < 0: deve · balance > 0: crédito.
+function weeklyLedger(student, throughDate){
+  const { linked } = getBillingGroup(student);
+  const members = [student, ...(linked ? [linked] : [])];
+  const start = billingStartOf(student);
+  const lessons = [];
+  members.forEach(m=>(m.trainings||[]).forEach(t=>{
+    if(!t.date || !isBillableTraining(t)) return;
+    if(start && t.date < start) return;
+    const price = (typeof t.price==='number' && !isNaN(t.price)) ? t.price : Number(m.paymentValue||0);
+    lessons.push({ date:t.date, price, absence:t.type==='falta' });
+  }));
+  const payments = members.flatMap(m=>m.payments||[]).filter(p=>p.date && (!start || p.date >= start));
   const totalPaid = payments.reduce((s,p)=>s+Number(p.value||0), 0);
-  let discountRemaining = payments.reduce((s,p)=>s+Number(p.discount||0), 0);
-  let cumulativeOwed = 0;
-  let lastPaidMonday = null;
+  const totalDiscount = payments.reduce((s,p)=>s+Number(p.discount||0), 0);
+  const res = { start, weeks:[], totalOwed:0, totalPaid, totalDiscount, balance:0, openWeeks:0, current:{lessons:0, value:0}, lastPaid:null };
 
+  const allDates = [...lessons.map(l=>l.date), ...payments.map(p=>p.date)].sort();
+  let weekStart = allDates.length ? getMonday(parseISO(allDates[0])) : getMonday(throughDate);
+  let credit = totalPaid + totalDiscount;
   while(weekStart <= throughDate){
-    const weekEnd = new Date(weekStart); weekEnd.setDate(weekEnd.getDate()+5);
-    if(weekEnd > throughDate) break;
-    const wStartISO = toISO(weekStart), wEndISO = toISO(weekEnd);
-    const sessionsThisWeek = trainingDates.filter(d=>d>=wStartISO && d<=wEndISO).length;
-    let weekOwed = sessionsThisWeek * Number(student.paymentValue||0);
-    const applied = Math.min(discountRemaining, weekOwed);
-    weekOwed -= applied;
-    discountRemaining -= applied;
-    cumulativeOwed += weekOwed;
-    if(totalPaid >= cumulativeOwed - 0.01){
-      lastPaidMonday = new Date(weekStart);
-    } else {
+    const saturday = new Date(weekStart); saturday.setDate(saturday.getDate()+5);
+    const sunday = new Date(weekStart); sunday.setDate(sunday.getDate()+6);
+    const a = toISO(weekStart), b = toISO(sunday);
+    const inWeek = lessons.filter(l=>l.date>=a && l.date<=b);
+    const owed = inWeek.reduce((s,l)=>s+l.price, 0);
+    if(saturday > throughDate){ // semana ainda em andamento — não cobra ainda
+      res.current = { lessons: inWeek.length, value: owed };
       break;
     }
+    const covered = Math.min(credit, owed);
+    credit -= covered;
+    const status = owed <= 0.005 ? 'sem' : covered >= owed-0.01 ? 'paga' : covered > 0.01 ? 'parcial' : 'aberta';
+    const friday = new Date(weekStart); friday.setDate(friday.getDate()+4);
+    res.weeks.push({ monday:new Date(weekStart), friday, lessons:inWeek.length, absences:inWeek.filter(l=>l.absence).length, owed, covered, status });
+    res.totalOwed += owed;
     weekStart.setDate(weekStart.getDate()+7);
   }
-  if(!lastPaidMonday) return null;
-  const friday = new Date(lastPaidMonday);
-  friday.setDate(friday.getDate()+4);
-  return { monday: lastPaidMonday, friday };
+  res.balance = totalPaid + totalDiscount - res.totalOwed;
+  res.openWeeks = res.weeks.filter(w=>w.status==='parcial' || w.status==='aberta').length;
+  for(const w of res.weeks){
+    if(w.status==='paga' || w.status==='sem') res.lastPaid = w; else break;
+  }
+  return res;
+}
+
+// Quanto o aluno semanal deve agora (0 se estiver em dia ou com crédito).
+function weeklyDebt(student){
+  if(student.paymentType!=='semanal' || student.suspended) return 0;
+  const b = weeklyLedger(student, today).balance;
+  return b < -0.01 ? Math.round(-b*100)/100 : 0;
 }
 
 function hasPendingPayment(student){
@@ -1218,18 +1278,131 @@ function hasPendingPayment(student){
     const hasRecord = payments.some(p=>p.date.startsWith(monthKey));
     return !hasRecord;
   } else {
-    // semanal: saldo devedor por VALOR, baseado nos treinos realmente dados em cada
+    // semanal: saldo devedor por VALOR, baseado nas aulas realmente dadas em cada
     // semana já encerrada — não na agenda fixa. Pagamentos parcelados somam certinho.
-    const { payments } = getBillingGroup(student);
-    if(payments.length===0){
-      const monday = getWeekDates(0)[0];
-      const diffDays = Math.floor((today - monday) / 86400000);
-      return diffDays >= 5; // chega no sábado da 1ª semana
-    }
-    const totalOwed = weeklyOwedByAttendance(student, today);
-    const totalPaid = payments.reduce((s,p)=>s+Number(p.value||0), 0);
-    return totalPaid < totalOwed - 0.01;
+    return weeklyDebt(student) > 0;
   }
+}
+
+function restartBilling(id){
+  const s = findStudent(id);
+  if(!s) return;
+  const date = billStartInput || defaultBillingStart();
+  if(!confirm(`Recomeçar a cobrança de "${s.name}" a partir de ${fmtBR(date)}?\n\nO saldo passa a contar só os treinos e pagamentos dessa data em diante. O histórico continua guardado.`)) return;
+  s.billingStart = date;
+  const linked = s.linkedStudentId ? findStudent(s.linkedStudentId) : null;
+  if(linked) linked.billingStart = date;
+  saveData();
+  render();
+}
+function restartAllBilling(){
+  const list = DATA.students.filter(s=>s.paymentType==='semanal');
+  if(!list.length){ alert('Nenhum aluno com plano semanal.'); return; }
+  const date = billStartInput || defaultBillingStart();
+  if(!confirm(`Recomeçar a cobrança de ${list.length} aluno(s) semanal(is) a partir de ${fmtBR(date)}?\n\nO saldo de todos passa a contar só os treinos e pagamentos dessa data em diante. O histórico de pagamentos e treinos continua guardado.`)) return;
+  list.forEach(s=>{ s.billingStart = date; });
+  saveData();
+  render();
+}
+function openWeeklyList(){ showWeeklyList=true; showGeneralSchedule=false; showReserveList=false; selectedStudentId=null; render(); }
+
+function weeklyStatusHtml(led){
+  if(led.balance < -0.01) return `<span style="color:var(--red);font-weight:700;">Deve ${money(-led.balance)}</span>`;
+  if(led.balance > 0.01) return `<span style="color:var(--green);font-weight:700;">Crédito de ${money(led.balance)}</span>`;
+  return `<span style="color:var(--green);font-weight:700;">Em dia</span>`;
+}
+
+// Painel do aluno semanal: saldo, semana em andamento e tabela semana a semana.
+function renderWeeklyPanel(student, readonly){
+  const led = weeklyLedger(student, today);
+  const debt = led.balance < -0.01, credit = led.balance > 0.01;
+  const cor = debt ? 'var(--red)' : 'var(--green)';
+  const titulo = debt ? `Deve ${money(-led.balance)}` : credit ? `Crédito de ${money(led.balance)}` : 'Em dia';
+  const sub = debt ? `${led.openWeeks} semana${led.openWeeks===1?'':'s'} em aberto`
+    : credit ? 'Pagou a mais — o valor abate das próximas semanas.' : 'Nenhuma semana encerrada em aberto.';
+  const shown = led.weeks.filter(w=>w.owed > 0.005).slice(-12).reverse();
+  const statusCell = w => w.status==='paga' ? `<span style="color:var(--green);font-weight:700;">Paga</span>`
+    : w.status==='parcial' ? `<span style="color:var(--amber);font-weight:700;">Parcial — faltam ${money(w.owed-w.covered)}</span>`
+    : `<span style="color:var(--red);font-weight:700;">Em aberto</span>`;
+  const rows = shown.map(w=>{
+    const normais = w.lessons - w.absences;
+    const aulas = `${normais} aula${normais===1?'':'s'}` + (w.absences ? ` + ${w.absences} falta${w.absences===1?'':'s'} cobrada${w.absences===1?'':'s'}` : '');
+    return `<tr><td>${fmtBR(toISO(w.monday)).slice(0,5)} a ${fmtBR(toISO(w.friday)).slice(0,5)}</td><td>${aulas}</td><td>${money(w.owed)}</td><td>${statusCell(w)}</td></tr>`;
+  }).join('') || `<tr><td colspan="4" style="color:var(--ink-soft);padding:20px 8px;">Nenhuma semana encerrada com aula cobrada ainda.</td></tr>`;
+  return `
+    <div class="panel" style="border-left:4px solid ${cor};">
+      <h4>Situação da cobrança semanal</h4>
+      <div style="font-family:'Oswald',sans-serif;font-size:28px;color:${cor};line-height:1.1;">${titulo}</div>
+      <p style="font-size:12.5px;color:var(--text-soft);margin:6px 0 0;">${sub}</p>
+      <p style="font-size:12.5px;color:var(--text-soft);margin:10px 0 0;">Semana atual (em andamento): <b style="color:var(--text);">${led.current.lessons} aula${led.current.lessons===1?'':'s'} = ${money(led.current.value)}</b> — entra na conta no sábado.</p>
+      <p style="font-size:12.5px;color:var(--text-soft);margin:6px 0 0;">Última semana quitada: ${led.lastPaid ? `<b style="color:var(--text);">${fmtBR(toISO(led.lastPaid.monday))} a ${fmtBR(toISO(led.lastPaid.friday))}</b>` : 'nenhuma ainda.'}</p>
+      ${led.start ? `<p style="font-size:11.5px;color:var(--text-faint);margin:6px 0 0;">Contagem iniciada em ${fmtBR(led.start)} — o que veio antes está no histórico, mas fora da conta.</p>` : ''}
+      ${readonly ? '' : `
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:14px;padding-top:14px;border-top:1px solid var(--border);">
+        <span style="font-size:12px;color:var(--text-soft);">Recomeçar a cobrança a partir de</span>
+        <input type="date" class="input" style="margin-bottom:0;width:auto;font-size:12.5px;padding:7px 10px;" value="${billStartInput || defaultBillingStart()}" oninput="billStartInput=this.value">
+        <button class="btn btn-secondary" style="width:auto;padding:8px 14px;font-size:12.5px;margin-bottom:0;" onclick="restartBilling('${student.id}')">Recomeçar</button>
+      </div>`}
+    </div>
+    <div class="panel">
+      <h4>Semana a semana</h4>
+      <div class="table-scroll">
+      <table>
+        <thead><tr><th>Semana</th><th>Aulas</th><th>Valor</th><th>Situação</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+      </div>
+      <p style="font-size:11.5px;color:var(--text-faint);margin-top:8px;margin-bottom:0;">Baseado nas aulas realmente dadas em cada semana já encerrada. Os pagamentos quitam as semanas da mais antiga para a mais nova.</p>
+    </div>`;
+}
+
+// Tela do personal: todos os alunos semanais e o saldo de cada um.
+function renderWeeklyList(){
+  const list = DATA.students.filter(s=>s.paymentType==='semanal').sort((a,b)=>a.name.localeCompare(b.name,'pt-BR',{sensitivity:'base'}));
+  let totalAberto = 0, devedores = 0;
+  const seen = new Set();
+  const rows = list.map(s=>{
+    const led = weeklyLedger(s, today);
+    const debt = s.suspended ? 0 : weeklyDebt(s);
+    // casal vinculado divide o mesmo saldo: soma no total uma vez só
+    const key = [s.id, s.linkedStudentId||''].sort().join('|');
+    if(debt > 0){ devedores++; if(!s.linkedStudentId || !seen.has(key)) totalAberto += debt; seen.add(key); }
+    const link = debt > 0 ? whatsappChargeLink(s) : null;
+    const linkedName = s.linkedStudentId && findStudent(s.linkedStudentId) ? findStudent(s.linkedStudentId).name : '';
+    return `<tr>
+      <td><a href="#" onclick="event.preventDefault();selectStudent('${s.id}')" style="color:var(--text);font-weight:600;">${s.name}</a>${linkedName?`<div style="font-size:10.5px;color:var(--blue);">🔗 ${isPaidByOther(s) ? 'pago por' : 'junto com'} ${linkedName}</div>`:''}</td>
+      <td>${s.suspended ? `<span style="color:var(--amber);font-weight:700;">Suspenso</span>` : weeklyStatusHtml(led)}${(!s.suspended && led.openWeeks) ? `<div style="font-size:10.5px;color:var(--text-faint);">${led.openWeeks} semana${led.openWeeks===1?'':'s'} em aberto</div>` : ''}</td>
+      <td>${led.current.lessons} aula${led.current.lessons===1?'':'s'} · ${money(led.current.value)}</td>
+      <td>${led.lastPaid ? fmtBR(toISO(led.lastPaid.friday)).slice(0,5) : '—'}</td>
+      <td>${link ? `<a href="${link}" target="_blank" rel="noopener" style="display:inline-block;background:#25D366;color:#fff;font-size:11px;font-weight:700;padding:5px 10px;border-radius:6px;text-decoration:none;white-space:nowrap;">Cobrar</a>` : ''}</td>
+    </tr>`;
+  }).join('') || `<tr><td colspan="5" style="color:var(--ink-soft);padding:20px 8px;">Nenhum aluno com plano semanal.</td></tr>`;
+  return `
+    <div class="section-title">Alunos semanais</div>
+    <div class="cards-row">
+      <div class="score-card accent-blue"><div class="lbl">Alunos semanais</div><div class="val">${list.length}</div></div>
+      <div class="score-card ${devedores?'accent-amber':'accent-green'}"><div class="lbl">Devendo</div><div class="val">${devedores}</div></div>
+      <div class="score-card ${totalAberto>0?'accent-amber':'accent-green'}"><div class="lbl">Total em aberto</div><div class="val">${money(totalAberto)}</div></div>
+    </div>
+    <div class="panel">
+      <h4>Situação de cada aluno</h4>
+      <div class="table-scroll">
+      <table>
+        <thead><tr><th>Aluno</th><th>Situação</th><th>Semana atual</th><th>Quitado até</th><th></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+      </div>
+      <p style="font-size:11.5px;color:var(--text-faint);margin-top:8px;margin-bottom:0;">A semana atual só entra na conta no sábado. Toque no nome para abrir o aluno.</p>
+    </div>
+    <div class="panel">
+      <h4>Recomeçar as cobranças de todos</h4>
+      <p style="font-size:12.5px;color:var(--text-soft);margin:0 0 12px;">Zera o saldo de todos os alunos semanais: a conta passa a considerar só os treinos e pagamentos da data escolhida em diante. O histórico de pagamentos e treinos continua guardado.</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <span style="font-size:12px;color:var(--text-soft);">A partir de</span>
+        <input type="date" class="input" style="margin-bottom:0;width:auto;font-size:12.5px;padding:7px 10px;" value="${billStartInput || defaultBillingStart()}" oninput="billStartInput=this.value">
+        <button class="btn btn-danger" style="width:auto;padding:8px 14px;font-size:12.5px;margin-bottom:0;" onclick="restartAllBilling()">Zerar e recomeçar todos</button>
+      </div>
+    </div>`;
 }
 
 function renderYearlyRevenueChart(students, year){
@@ -1388,10 +1561,10 @@ async function saveStudentPass(){
 }
 
 /* ============ AÇÕES: ALUNOS ============ */
-function selectStudent(id){ selectedStudentId=id; showGeneralSchedule=false; showReserveList=false; activeTab='financeiro'; weekOffset=0; render(); }
-function goHome(){ selectedStudentId=null; showGeneralSchedule=false; showReserveList=false; render(); }
-function openGeneralSchedule(){ showGeneralSchedule=true; showReserveList=false; selectedStudentId=null; render(); }
-function openReserveList(){ showReserveList=true; showGeneralSchedule=false; selectedStudentId=null; render(); }
+function selectStudent(id){ selectedStudentId=id; showGeneralSchedule=false; showReserveList=false; showWeeklyList=false; activeTab='financeiro'; weekOffset=0; render(); }
+function goHome(){ selectedStudentId=null; showGeneralSchedule=false; showReserveList=false; showWeeklyList=false; render(); }
+function openGeneralSchedule(){ showGeneralSchedule=true; showReserveList=false; showWeeklyList=false; selectedStudentId=null; render(); }
+function openReserveList(){ showReserveList=true; showGeneralSchedule=false; showWeeklyList=false; selectedStudentId=null; render(); }
 function openNewReserveModal(id){
   editingReserveId = id || null;
   showNewReserveModal = true;
@@ -1540,7 +1713,7 @@ async function deleteStudent(id){
   if(!confirm(`Excluir o aluno "${s.name}"? Todos os dados financeiros e de treino serão perdidos.`)) return;
   if(s.linkedStudentId){
     const linked = findStudent(s.linkedStudentId);
-    if(linked && linked.linkedStudentId===id) linked.linkedStudentId = '';
+    if(linked && linked.linkedStudentId===id){ linked.linkedStudentId = ''; linked.linkedPayerId = ''; }
   }
   try{ const u = await auxSignIn(s.username, s.password); await u.delete(); }
   catch(err){ console.warn('Login do aluno não excluído', err); }
@@ -1585,12 +1758,21 @@ async function saveProfile(id){
   const oldLinkedId = s.linkedStudentId || '';
   if(oldLinkedId && oldLinkedId!==newLinkedId){
     const oldLinked = findStudent(oldLinkedId);
-    if(oldLinked && oldLinked.linkedStudentId===id) oldLinked.linkedStudentId = '';
+    if(oldLinked && oldLinked.linkedStudentId===id){ oldLinked.linkedStudentId = ''; oldLinked.linkedPayerId = ''; }
   }
   s.linkedStudentId = newLinkedId;
+  const payerChoice = document.getElementById('pf-payer') ? document.getElementById('pf-payer').value : '';
+  s.linkedPayerId = !newLinkedId ? '' : payerChoice==='self' ? id : payerChoice==='linked' ? newLinkedId : '';
   if(newLinkedId){
     const newLinked = findStudent(newLinkedId);
-    if(newLinked) newLinked.linkedStudentId = id;
+    if(newLinked){
+      // o novo vinculado larga o par antigo dele, se tinha
+      if(newLinked.linkedStudentId && newLinked.linkedStudentId!==id){
+        const ex = findStudent(newLinked.linkedStudentId);
+        if(ex && ex.linkedStudentId===newLinked.id){ ex.linkedStudentId = ''; ex.linkedPayerId = ''; }
+      }
+      newLinked.linkedStudentId = id; newLinked.linkedPayerId = s.linkedPayerId;
+    }
   }
   saveData();
   render();
@@ -1626,10 +1808,7 @@ function abonarPagamento(id){
   // inflar o faturamento.
   let waivedAmount = 0;
   if(s.paymentType==='semanal'){
-    const { payments } = getBillingGroup(s);
-    const totalOwed = weeklyOwedByAttendance(s, today);
-    const totalPaid = payments.reduce((sum,p)=>sum+Number(p.value||0), 0);
-    waivedAmount = Math.max(0, totalOwed - totalPaid);
+    waivedAmount = Math.max(0, -weeklyLedger(s, today).balance);
   }
   s.payments.push({id:uid(), date: toISO(today), value:0, type: s.paymentType, waived:true, discount: waivedAmount});
   saveData();
@@ -2020,11 +2199,13 @@ function openTrainingModal(dateISO){
   modalDate = dateISO;
   if(existing){
     modalType = existing.type;
+    modalCharge = existing.type==='falta' && existing.charge===true;
     modalMuscles = existing.muscles ? [...existing.muscles] : [];
     modalTime = existing.time || (sched.active ? sched.time : '');
     modalNote = existing.note || '';
   } else {
     modalType = 'comigo';
+    modalCharge = false;
     modalMuscles = [];
     modalTime = sched.active ? sched.time : '';
     modalNote = '';
@@ -2052,14 +2233,20 @@ function toggleModalMuscle(m){
 }
 function saveTraining(){
   const s=findStudent(modalStudentId);
-  s.trainings = s.trainings.filter(t=>t.date!==modalDate);
   const note = modalNote.trim();
+  if(modalType!=='falta' && modalType!=='descanso' && modalMuscles.length===0){ alert('Selecione ao menos um grupamento muscular.'); return; }
+  // O valor da aula fica gravado no treino: reajustar o preço depois não muda o que já passou.
+  const previous = s.trainings.find(t=>t.date===modalDate);
+  const price = (previous && typeof previous.price==='number') ? previous.price : Number(s.paymentValue||0);
+  s.trainings = s.trainings.filter(t=>t.date!==modalDate);
   if(modalType==='falta' || modalType==='descanso'){
-    s.trainings.push({id:uid(), date:modalDate, type:modalType, muscles:[], time:null, note});
+    const entry = {id:uid(), date:modalDate, type:modalType, muscles:[], time:null, note};
+    if(modalType==='falta' && modalCharge && !modalAlunoMode){ entry.charge = true; entry.price = price; }
+    s.trainings.push(entry);
   } else {
-    if(modalMuscles.length===0){ alert('Selecione ao menos um grupamento muscular.'); return; }
     const entry = {id:uid(), date:modalDate, type:modalType, muscles:[...modalMuscles], note};
     entry.time = (modalType==='comigo'||modalType==='reposicao') ? (modalTime || null) : null;
+    if(modalType==='comigo'||modalType==='reposicao') entry.price = price;
     s.trainings.push(entry);
   }
   saveData();
@@ -2537,7 +2724,7 @@ function renderTrainingModal(readonly){
         ${(modalType!=='falta' && modalType!=='descanso') ? `
         <label class="field-label">Grupamento muscular</label>
         <div class="muscle-grid">${musclesHtml}</div>
-        ` : `<p style="color:var(--ink-soft);font-size:13px;margin-bottom:16px;">${modalType==='descanso' ? 'Dia de descanso — não é preciso registrar grupamento muscular.' : 'Marque como falta — não é preciso registrar grupamento muscular.'}</p>`}
+        ` : `<p style="color:var(--ink-soft);font-size:13px;margin-bottom:16px;">${modalType==='descanso' ? 'Dia de descanso — não é preciso registrar grupamento muscular.' : 'Marque como falta — não é preciso registrar grupamento muscular.'}</p>${(modalType==='falta' && !readonly) ? `<label style="display:flex;align-items:center;gap:10px;background:var(--surface-2);border:1.5px solid ${modalCharge?'var(--amber)':'var(--border)'};border-radius:10px;padding:12px 14px;margin-bottom:16px;cursor:pointer;font-size:13.5px;"><input type="checkbox" ${modalCharge?'checked':''} onchange="modalCharge=this.checked;render()" style="width:18px;height:18px;"><span><b>Cobrar esta falta</b><br><span style="font-size:11.5px;color:var(--text-soft);">Entra na conta da semana como uma aula normal.</span></span></label>` : ''}`}
         <label class="field-label">Observação (opcional)</label>
         <textarea id="modal-note" class="input" style="min-height:70px;resize:vertical;font-family:inherit;" placeholder="Ex: sentiu dor no joelho, pediu para reduzir carga..." oninput="modalNote=this.value">${modalNote}</textarea>
         <div class="modal-actions">
@@ -2573,7 +2760,8 @@ function renderFinanceiro(student, readonly){
     : `
         <div style="font-size:12px;color:var(--green);margin-top:4px;font-weight:600;">Sugerido ${student.paymentType==='mensal'?'no mês':'na semana'}: ${money(suggested.total)} (${suggested.count} aula${suggested.count===1?'':'s'})</div>
         <div style="font-size:12px;color:var(--ink-soft);margin-top:4px;font-weight:600;">Previsto mensal: ${money(valorPrevistoMensal)} (${fridaysThisMonth} sexta${fridaysThisMonth===1?'':'s'}-feira${fridaysThisMonth===1?'':'s'})</div>
-        ${readonly?'':(whatsappChargeLink(student) ? `<a href="${whatsappChargeLink(student)}" target="_blank" rel="noopener" style="display:block;text-align:center;margin-top:12px;background:#25D366;color:#fff;padding:9px;border-radius:8px;font-weight:700;font-size:12.5px;text-decoration:none;">Cobrar via WhatsApp</a>` : `<div style="margin-top:12px;font-size:11.5px;color:var(--text-faint);">Cadastre o WhatsApp do aluno no Perfil para habilitar a cobrança.</div>`)}
+        ${groupChargeHtml(student)}
+        ${(readonly || isPaidByOther(student))?'':(whatsappChargeLink(student) ? `<a href="${whatsappChargeLink(student)}" target="_blank" rel="noopener" style="display:block;text-align:center;margin-top:12px;background:#25D366;color:#fff;padding:9px;border-radius:8px;font-weight:700;font-size:12.5px;text-decoration:none;">${groupCharge(student).linked ? `Cobrar ${money(groupCharge(student).total)} via WhatsApp` : 'Cobrar via WhatsApp'}</a>` : (buildWhatsappNumber(student.whatsapp) ? '' : `<div style="margin-top:12px;font-size:11.5px;color:var(--text-faint);">Cadastre o WhatsApp do aluno no Perfil para habilitar a cobrança.</div>`))}
         ${readonly?'':`<button class="btn btn-secondary" style="width:100%;margin-top:8px;font-size:12.5px;padding:9px;" onclick="sendPushToStudent('${student.id}','Pagamento pendente','Olá ${student.name.split(' ')[0]}! Passando para lembrar do pagamento na Bruno Personal Trainer.')">🔔 Notificar via push</button>`}
       `;
 
@@ -2593,7 +2781,6 @@ function renderFinanceiro(student, readonly){
         <div class="lbl">Plano contratado</div>
         <div class="val" style="font-size:22px;text-transform:capitalize;">${student.paymentType}${student.suspended?' (suspenso)':''}</div>
         <div style="font-size:13px;color:var(--ink-soft);margin-top:8px;">${money(student.paymentValue)} por aula</div>
-        ${student.linkedStudentId && findStudent(student.linkedStudentId) ? `<div style="font-size:12px;color:var(--blue);margin-top:4px;font-weight:600;">🔗 Pagamento vinculado a ${findStudent(student.linkedStudentId).name}</div>` : ''}
         ${planoInfoHtml}
       </div>
     </div>
@@ -2606,7 +2793,7 @@ function renderFinanceiro(student, readonly){
       </div>
       <div class="form-row">
         <div class="form-group"><label class="field-label">Data</label><input type="date" id="pay-date" class="input" value="${toISO(today)}"></div>
-        <div class="form-group"><label class="field-label">Valor (R$)</label><input type="number" id="pay-value" class="input" value="${suggested.total || student.paymentValue}"></div>
+        <div class="form-group"><label class="field-label">Valor (R$)</label><input type="number" id="pay-value" class="input" value="${groupCharge(student).total || weeklyDebt(student) || suggested.total || student.paymentValue}"></div>
         <div class="form-group"><label class="field-label">Desconto (R$)</label><input type="number" id="pay-discount" class="input" value="0" placeholder="0,00"></div>
         <div class="form-group"><label class="field-label">Tipo</label>
           <div style="display:flex;gap:8px;">
@@ -2621,17 +2808,7 @@ function renderFinanceiro(student, readonly){
       <p style="font-size:11.5px;color:var(--text-faint);margin-top:10px;margin-bottom:0;">O desconto abate do valor que o sistema considera "devido" naquela semana — assim ele não aparece como pendência por engano.</p>
     </div>`}
 
-    ${student.paymentType==='semanal' ? (()=>{
-      const lastPaid = lastPaidOffWeek(student, today);
-      return `
-    <div class="panel">
-      <h4>Última semana quitada</h4>
-      ${lastPaid
-        ? `<p style="font-size:14px;color:var(--text);margin:0;">De <b>${fmtBR(toISO(lastPaid.monday))}</b> (segunda) até <b>${fmtBR(toISO(lastPaid.friday))}</b> (sexta)</p>`
-        : `<p style="font-size:13px;color:var(--text-faint);margin:0;">Nenhuma semana totalmente quitada ainda.</p>`}
-      <p style="font-size:11.5px;color:var(--text-faint);margin-top:8px;margin-bottom:0;">Baseado nas aulas realmente dadas em cada semana já encerrada — não na data em que o pagamento foi feito.</p>
-    </div>`;
-    })() : ''}
+    ${student.paymentType==='semanal' ? renderWeeklyPanel(student, readonly) : ''}
 
     ${student.paymentType==='mensal' ? `
     <div class="panel">
@@ -3021,7 +3198,14 @@ function renderPerfil(student){
           <option value="">Nenhum</option>
           ${DATA.students.filter(o=>o.id!==student.id).map(o=>`<option value="${o.id}" ${student.linkedStudentId===o.id?'selected':''}>${o.name}</option>`).join('')}
         </select>
-        <p style="font-size:11.5px;color:var(--text-faint);margin:0;">Quando vinculado, um pagamento registrado em qualquer um dos dois quita a dívida dos DOIS juntos (soma os treinos e os pagamentos de ambos na hora de calcular pendência).</p>
+        <p style="font-size:11.5px;color:var(--text-faint);margin:0 0 12px;">Quando vinculado, um pagamento registrado em qualquer um dos dois quita a dívida dos DOIS juntos (soma os treinos e os pagamentos de ambos na hora de calcular pendência).</p>
+        <label class="field-label">Quem paga a conta dos dois</label>
+        <select id="pf-payer" class="input" style="margin-bottom:4px;">
+          <option value="">Não definido</option>
+          <option value="self" ${student.linkedStudentId && student.linkedPayerId===student.id?'selected':''}>${student.name} (este aluno)</option>
+          <option value="linked" ${student.linkedStudentId && student.linkedPayerId===student.linkedStudentId?'selected':''}>O aluno vinculado acima</option>
+        </select>
+        <p style="font-size:11.5px;color:var(--text-faint);margin:0;">A cobrança pelo WhatsApp vai só para quem paga, já com a soma dos dois.</p>
       </div>
       <div style="background:var(--surface-2);border:1.5px solid var(--border);border-radius:10px;padding:14px 16px;margin-bottom:20px;">
         <div style="font-size:11px;color:var(--text-faint);text-transform:uppercase;letter-spacing:.05em;margin-bottom:6px;">Pagamento sugerido (${student.paymentType==='mensal'?'mensal':'semanal'} · antecipado)</div>
@@ -3051,7 +3235,8 @@ function renderAdminApp(){
     return `
     <div class="student-item ${selectedStudentId===s.id?'active':''}" onclick="selectStudent('${s.id}')">
       <div class="s-name">${s.name}${s.suspended?' <span style="background:var(--surface-3);color:var(--amber);font-size:9px;font-weight:700;padding:2px 7px;border-radius:10px;margin-left:6px;vertical-align:middle;">SUSPENSO</span>':''}${pending?' <span style="background:var(--red);color:#fff;font-size:9px;font-weight:700;padding:2px 7px;border-radius:10px;margin-left:6px;vertical-align:middle;">PAGAMENTO PENDENTE</span>':''}</div>
-      <div class="s-plan">${s.paymentType} · ${money(s.paymentValue)}/aula</div>
+      ${isPaidByOther(s) ? `<div style="font-size:10.5px;color:var(--blue);font-weight:600;">🔗 pago por ${billingPayer(s).name}</div>` : ''}
+      <div class="s-plan">${s.paymentType} · ${money(s.paymentValue)}/aula${weeklyDebt(s) > 0 ? ` · <b style="color:var(--red);">deve ${money(weeklyDebt(s))}</b>` : ''}</div>
       ${chargeLink ? `<a href="${chargeLink}" target="_blank" rel="noopener" onclick="event.stopPropagation()" style="display:inline-block;margin-top:6px;background:#25D366;color:#fff;font-size:10.5px;font-weight:700;padding:4px 9px;border-radius:6px;text-decoration:none;">Cobrar via WhatsApp</a>` : ''}
     </div>`;
   }).join('') || `<div style="color:var(--ink-soft);font-size:13px;padding:10px 4px;">Nenhum aluno ainda.</div>`;
@@ -3075,6 +3260,8 @@ function renderAdminApp(){
     mainContent = renderHorarioGeral(false);
   } else if(showReserveList){
     mainContent = renderReserveList();
+  } else if(showWeeklyList){
+    mainContent = renderWeeklyList();
   } else if(!student){
     const [selYear, selMonthNum] = homeMonth.split('-').map(Number);
     const selMonthKey = homeMonth;
@@ -3155,6 +3342,7 @@ function renderAdminApp(){
         <button class="tb-btn" style="background:${showGeneralSchedule?'var(--blue)':'rgba(255,255,255,0.08)'};" onclick="openGeneralSchedule()">Horário Geral</button>
         <button class="tb-btn" style="background:var(--blue);" onclick="openNewStudentModal()">+ Novo aluno</button>
         <button class="tb-btn" style="background:${showReserveList?'var(--amber)':'rgba(255,255,255,0.08)'};" onclick="openReserveList()">Cadastro reserva</button>
+        <button class="tb-btn" style="background:${showWeeklyList?'var(--blue)':'rgba(255,255,255,0.08)'};" onclick="openWeeklyList()">Semanais</button>
         <button class="tb-btn" onclick="exportBackup()">Exportar backup</button>
         <button class="tb-btn" onclick="triggerImport()">Importar backup</button>
         <input type="file" id="import-file" accept="application/json" style="display:none;" onchange="importBackup(event)">
