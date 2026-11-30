@@ -1122,7 +1122,7 @@ function whatsappChargeLink(student){
   } else {
     const p = g.parts[0];
     const junto = p.name!==firstName ? ` (${p.name})` : '';
-    detalhe = p.label==='aulas em aberto' ? `Valor em aberto${junto}: ${money(g.total)}` : `Valor do plano mensal${junto}: ${money(g.total)}`;
+    detalhe = p.label==='aulas em aberto' ? `Valor em aberto${junto}: ${money(g.total)}` : p.previsto ? `Valor da semana${junto}: ${money(g.total)}` : `Valor do plano mensal${junto}: ${money(g.total)}`;
   }
   const msg = `Olá ${firstName}! Passando para lembrar do pagamento na Bruno Personal Trainer. ${detalhe}. Qualquer dúvida, é só chamar por aqui. Obrigado! 💪`;
   return `https://wa.me/${number}?text=${encodeURIComponent(msg)}`;
@@ -1168,12 +1168,16 @@ function groupCharge(student){
   if(semanais.length){
     const debt = weeklyDebt(semanais[0]);
     if(debt > 0) parts.push({ name: semanais.map(m=>m.name.split(' ')[0]).join(' e '), label:'aulas em aberto', amount: debt });
+    else semanais.forEach(m=>{
+      const sug = calcSuggestedPayment(m);
+      if(sug.total > 0) parts.push({ name: m.name.split(' ')[0], label:`previsto na semana (${sug.count} aula${sug.count===1?'':'s'})`, amount: sug.total, previsto:true });
+    });
   }
   members.filter(m=>cobravel(m) && m.paymentType==='mensal').forEach(m=>{
     const sug = calcSuggestedPayment(m);
     if(sug.total > 0) parts.push({ name: m.name.split(' ')[0], label:`mensalidade (${sug.count} aula${sug.count===1?'':'s'})`, amount: sug.total });
   });
-  return { parts, total: parts.reduce((a,p)=>a+p.amount, 0), linked };
+  return { parts, total: parts.reduce((a,p)=>a+p.amount, 0), linked, previsto: parts.length>0 && parts.every(p=>p.previsto) };
 }
 // Caixa "Total a cobrar" mostrada no Financeiro quando há aluno vinculado.
 function groupChargeHtml(student){
@@ -1186,7 +1190,7 @@ function groupChargeHtml(student){
   const linhas = g.parts.map(p=>`<div style="display:flex;justify-content:space-between;gap:10px;font-size:12px;color:var(--text-soft);margin-top:3px;"><span>${p.name} · ${p.label}</span><b>${money(p.amount)}</b></div>`).join('');
   return `<div style="margin-top:12px;padding:10px 12px;background:var(--surface-2);border:1.5px solid var(--blue);border-radius:10px;">
     <div style="font-size:11.5px;color:var(--blue);font-weight:700;">🔗 ${quem}</div>
-    ${g.parts.length ? `${linhas}<div style="display:flex;justify-content:space-between;gap:10px;font-size:14px;font-weight:700;color:var(--text);margin-top:6px;padding-top:6px;border-top:1px solid var(--border);"><span>Total a cobrar</span><span>${money(g.total)}</span></div>` : `<div style="font-size:12px;color:var(--green);font-weight:600;margin-top:4px;">Nada a cobrar agora.</div>`}
+    ${g.parts.length ? `${linhas}<div style="display:flex;justify-content:space-between;gap:10px;font-size:14px;font-weight:700;color:var(--text);margin-top:6px;padding-top:6px;border-top:1px solid var(--border);"><span>${g.previsto ? 'Total previsto na semana' : 'Total a cobrar'}</span><span>${money(g.total)}</span></div>` : `<div style="font-size:12px;color:var(--green);font-weight:600;margin-top:4px;">Nada a cobrar agora.</div>`}
   </div>`;
 }
 
