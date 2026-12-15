@@ -116,7 +116,7 @@
   .s-plan{font-size:11px;color:var(--text-faint);margin-top:2px;text-transform:capitalize;}
   .add-student-btn{width:100%;padding:11px;border-radius:var(--radius-sm);background:var(--blue);color:#fff;font-weight:600;font-size:13.5px;margin-bottom:16px;}
   .add-student-btn:hover{background:#3651e0;}
-  .main{flex:1;padding:26px 30px;overflow-x:hidden;min-width:0;}
+  .main{flex:1;padding:26px 30px;overflow-x:hidden;overflow-x:clip;min-width:0;}
   .mobile-student-select{display:none;}
 
   /* overview cards */
@@ -166,7 +166,7 @@
   }
 
   /* tabs */
-  .tabs{display:flex;gap:4px;margin-bottom:22px;border-bottom:1.5px solid var(--border);overflow-x:auto;white-space:nowrap;scrollbar-width:none;}
+  .tabs{display:flex;gap:4px;margin-bottom:22px;border-bottom:1.5px solid var(--border);overflow-x:auto;white-space:nowrap;scrollbar-width:none;position:sticky;top:var(--topbar-h,60px);z-index:15;background:var(--bg);}
   .tabs::-webkit-scrollbar{display:none;}
   .tab-btn{padding:11px 16px;background:none;font-weight:600;font-size:13.5px;color:var(--text-soft);border-bottom:3px solid transparent;margin-bottom:-1.5px;flex-shrink:0;}
   .tab-btn.active{color:var(--blue);border-color:var(--blue);}
@@ -3454,7 +3454,14 @@ function render(){
   if(!currentUser){ renderLogin(); return; }
   if(currentUser.role==='admin'){ renderAdminApp(); }
   else { renderAlunoApp(); }
+  syncTopbarHeight();
 }
+// O menu de abas fica preso logo abaixo da barra superior, que muda de altura no celular.
+function syncTopbarHeight(){
+  const tb = document.querySelector('.topbar');
+  if(tb) document.documentElement.style.setProperty('--topbar-h', (tb.offsetHeight - 1) + 'px');
+}
+window.addEventListener('resize', syncTopbarHeight);
 
 function renderLoadingScreen(){
   document.getElementById('app').innerHTML = `
