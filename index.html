@@ -61,12 +61,12 @@
   .brand-mark{font-family:'Oswald',sans-serif;font-size:13px;letter-spacing:0.35em;color:var(--amber);margin-bottom:18px;}
   .login-side h1{font-size:44px;line-height:1.05;max-width:460px;}
   .login-side p{color:var(--text-soft);max-width:420px;margin-top:18px;font-size:15px;line-height:1.6;}
-  .login-logo-inline{width:160px;height:105px;object-fit:contain;background:#fff;border-radius:var(--radius-md);padding:10px;margin-bottom:18px;box-shadow:var(--shadow-md);}
+  .login-logo-inline{width:140px;height:92px;object-fit:contain;background:#E9ECF2;border-radius:14px;padding:8px;margin-bottom:18px;box-shadow:0 4px 14px rgba(0,0,0,.22);}
   .login-logo-float{display:none;}
   @media(min-width:901px){
     .login-side h1{font-size:52px;}
     .login-logo-inline{display:none;}
-    .login-logo-float{display:block;position:absolute;right:8%;top:50%;transform:translateY(-50%);width:360px;height:236px;object-fit:contain;background:#fff;border-radius:28px;padding:20px;z-index:1;box-shadow:var(--shadow-lg);}
+    .login-logo-float{display:block;position:absolute;right:8%;top:50%;transform:translateY(-50%);width:300px;height:197px;object-fit:contain;background:#E9ECF2;border-radius:22px;padding:16px;z-index:1;box-shadow:0 10px 30px rgba(0,0,0,.28);}
   }
   .score-row{display:flex;gap:26px;margin-top:46px;}
   .score-item .num{font-family:'Oswald',sans-serif;font-size:34px;color:var(--amber);}
@@ -629,8 +629,8 @@ const SPLASH_VARIANT = /[?&]abertura=portal\b/.test(location.search) ? 'portal' 
     // tira a caixa do fluxo na posição atual, em px, para poder voar até o alvo
     Object.assign(box.style, {position:'fixed', left:from.left+'px', top:from.top+'px', width:from.width+'px', height:from.height+'px', padding:pad, aspectRatio:'auto'});
     const fly = box.animate([
-      {left:from.left+'px', top:from.top+'px', width:from.width+'px', height:from.height+'px', padding:pad, borderRadius:radius, boxShadow:'0 0 0 0 rgba(0,0,0,0)'},
-      {left:to.left+'px', top:to.top+'px', width:to.width+'px', height:to.height+'px', padding:ts.paddingTop, borderRadius:ts.borderTopLeftRadius, boxShadow:ts.boxShadow}
+      {left:from.left+'px', top:from.top+'px', width:from.width+'px', height:from.height+'px', padding:pad, borderRadius:radius, boxShadow:'0 0 0 0 rgba(0,0,0,0)', backgroundColor:'#fff'},
+      {left:to.left+'px', top:to.top+'px', width:to.width+'px', height:to.height+'px', padding:ts.paddingTop, borderRadius:ts.borderTopLeftRadius, boxShadow:ts.boxShadow, backgroundColor:ts.backgroundColor}
     ], {duration:950, easing:'cubic-bezier(.65,0,.2,1)', fill:'forwards'});
     splash.animate([{backgroundColor:'#fff'}, {backgroundColor:'rgba(255,255,255,0)'}], {duration:700, delay:200, easing:'ease', fill:'forwards'});
     const form = document.querySelector('.login-form-side');
