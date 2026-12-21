@@ -9,7 +9,9 @@
      alunos/{id}   = {nome, valor, mensalista, ativo, horarios:{seg:{h, v?}}}
      semanas/{seg} = {inicio, treinos:{dia:{id:valor|false}},
                       faltas:{dia:{id:valor|false}},
-                      mudancas:{id:{diaDaGrade:{para, h}}},
+                      mudancas:{id:{diaDaGrade:{para, h} | {para:"cancelada", h:"", antes}}},
+                      adicionadas:{id:{dia:{h}}},        (só nesta semana, botão "+ Adicionar aluno")
+                      grade:{id:{dia:{h, v?}}},          (só nas semanas de festas, ver PP_FESTAS)
                       pagamentos:{pid:{aluno, valor, tipo, dia, data, em, apagado?}}}
    Cada toque grava só o pedaço que mudou (PATCH), para dois aparelhos
    abertos ao mesmo tempo não apagarem o que o outro marcou.
@@ -48,37 +50,69 @@ function ppData(){
 function ppAluno(id){ const a = ppData().alunos[id]; return a ? Object.assign({}, a, {id}) : null; }
 function ppTodos(){ return Object.entries(ppData().alunos).map(([id,a])=>Object.assign({}, a, {id})); }
 function ppAtivos(){ return ppTodos().filter(a=>a.ativo!==false).sort((a,b)=>String(a.nome).localeCompare(String(b.nome),'pt-BR')); }
-function ppWk(id){ const w = ppData().semanas[id] || {}; return { treinos:w.treinos||{}, faltas:w.faltas||{}, mudancas:w.mudancas||{}, pagamentos:w.pagamentos||{} }; }
+function ppWk(id){ const w = ppData().semanas[id] || {}; return { id, treinos:w.treinos||{}, faltas:w.faltas||{}, mudancas:w.mudancas||{}, pagamentos:w.pagamentos||{}, grade:w.grade||null, adicionadas:w.adicionadas||{} }; }
 const ppIsMens = a => !!(a && a.mensalista);
-function ppGrade(a, d){ return a && a.horarios && a.horarios[d] ? a.horarios[d] : null; }
-function ppPrice(a, d){ if(ppIsMens(a)) return 0; const h = ppGrade(a,d); return h && h.v!=null && h.v!=='' ? ppNum(h.v) : ppNum(a.valor); }
+
+/* Semanas de festas: usam a grade guardada na própria semana (semanas/{id}/grade/{aluno}/{dia}:{h,v?}).
+   Fora delas vale o horário do cadastro. A partir de 4/1/2027 volta a grade normal. */
+const PP_FESTAS = {
+  '2026-12-21': {nome:'Semana do Natal', dias:['seg','ter','qua','qui'], ate:{qui:'17:00'}},
+  '2026-12-28': {nome:'Semana do Ano Novo', dias:['seg','ter','qua'], ate:{}}
+};
+const ppFesta = wid => PP_FESTAS[wid] || null;
+const ppAberto = (wid,d) => ppDayIdx(d)>=0 && (!ppFesta(wid) || ppFesta(wid).dias.includes(d));
+const ppLimite = (wid,d) => { const f = ppFesta(wid); return (f && f.ate && f.ate[d]) || ''; };
+const ppDentro = (wid,d,h) => { if(!ppAberto(wid,d)) return false; const l = ppLimite(wid,d); return !l || !h || h<l; };
+const ppDiasAbertos = wid => PP_DIAS.filter(([k])=>ppAberto(wid,k));
+/* horário base da semana: grade de festas ou cadastro */
+function ppHB(a, wid){
+  if(!a) return {};
+  if(!ppFesta(wid)) return a.horarios || {};
+  const g = (ppData().semanas[wid] || {}).grade, x = g && g[a.id], o = {};
+  if(x) for(const k in x) if(x[k]) o[k] = x[k];
+  return o;
+}
+/* + aulas adicionadas só nesta semana (semanas/{id}/adicionadas/{aluno}/{dia}:{h}) */
+function ppHG(a, wid){
+  const b = ppHB(a, wid), ad = (ppData().semanas[wid] || {}).adicionadas, x = ad && a && ad[a.id];
+  if(!x) return b;
+  const o = Object.assign({}, b);
+  for(const k in x) if(x[k] && !o[k]) o[k] = {h:x[k].h||'', add:true};
+  return o;
+}
+function ppGrade(a, d, wid){ const g = ppHG(a, wid || PP.week); return g[d] || null; }
+function ppPrice(a, d, wid){ if(ppIsMens(a)) return 0; const h = ppGrade(a,d,wid); return h && h.v!=null && h.v!=='' ? ppNum(h.v) : ppNum(a.valor); }
 const ppTrained = (w,d,id) => typeof (w.treinos[d] && w.treinos[d][id]) === 'number';
 /* falta paga: cobra o dia, mas não conta como treino */
 const ppFaltou = (w,d,id) => !ppTrained(w,d,id) && typeof (w.faltas[d] && w.faltas[d][id]) === 'number';
+/* troca da semana; para:"cancelada" = tirado do horário só nesta semana (× na aba Dia) */
 function ppMove(w,id,f){ const m = w.mudancas[id] && w.mudancas[id][f]; return m && m.para ? m : null; }
-const ppSemCobranca = a => !ppIsMens(a) && ppNum(a.valor)===0 && PP_DIAS.every(([d])=>!ppGrade(a,d) || ppPrice(a,d)===0);
+const ppSemCobranca = (a, wid) => !ppIsMens(a) && ppNum(a.valor)===0 && PP_DIAS.every(([d])=>!ppGrade(a,d,wid) || ppPrice(a,d,wid)===0);
 
 /* aulas que acontecem no dia d desta semana, já com as trocas; o treino fica guardado no dia original da grade (from) */
 function ppSlotsOn(d, w){
   const out = [];
   for(const a of ppAtivos()){
     for(const [f] of PP_DIAS){
-      const g = ppGrade(a,f); if(!g) continue;
+      const g = ppGrade(a,f,w.id); if(!g) continue;
       const m = ppMove(w,a.id,f); const to = m ? m.para : f; if(to!==d) continue;
       const h = (m && m.h) || g.h || '';
-      out.push({a, from:f, h, fromOther:to!==f, timeChanged:!!m && h!==(g.h||'')});
+      if(!ppDentro(w.id,to,h)) continue;
+      out.push({a, from:f, h, fromOther:to!==f, timeChanged:!!m && h!==(g.h||''), added:!!g.add});
     }
   }
   return out.sort((x,y)=>String(x.h).localeCompare(String(y.h)) || String(x.a.nome).localeCompare(String(y.a.nome),'pt-BR'));
 }
-function ppAwayFrom(d, w){ return ppAtivos().filter(a=>ppGrade(a,d)).map(a=>({a, m:ppMove(w,a.id,d)})).filter(x=>x.m && x.m.para!==d); }
+function ppAwayFrom(d, w){ return ppAtivos().filter(a=>ppGrade(a,d,w.id)).map(a=>({a, m:ppMove(w,a.id,d)})).filter(x=>x.m && x.m.para!==d); }
 function ppMovesText(a, w){
-  return PP_DIAS.filter(([f])=>ppGrade(a,f) && ppMove(w,a.id,f)).map(([f,ab])=>{ const m = ppMove(w,a.id,f); return ab+' → '+ppDAb(m.para)+' '+(m.h||a.horarios[f].h||''); }).join(' · ');
+  const hg = ppHG(a, w.id);
+  return PP_DIAS.filter(([f])=>hg[f] && ppMove(w,a.id,f)).map(([f,ab])=>{ const m = ppMove(w,a.id,f); return ppDayIdx(m.para)>=0 ? ab+' → '+ppDAb(m.para)+' '+(m.h||hg[f].h||'') : ab+' fora nesta semana'; }).join(' · ');
 }
 function ppCalc(a, id){
   const w = ppWk(id); let previsto=0, aulasGrade=0, devido=0, feitas=0, pago=0, faltasPagas=0, valFaltas=0; const pays=[];
   for(const [d] of PP_DIAS){
-    if(ppGrade(a,d)){ aulasGrade++; previsto += ppPrice(a,d); }
+    const g = ppGrade(a,d,id);
+    if(g){ const m = ppMove(w,a.id,d), to = m ? m.para : d, hh = (m && m.h) || g.h || ''; if(ppDentro(id,to,hh)){ aulasGrade++; previsto += ppPrice(a,d,id); } }
     const v = w.treinos[d] && w.treinos[d][a.id];
     if(typeof v==='number'){ feitas++; devido += ppIsMens(a) ? 0 : v; } // mensalista: já pago no mês
     else if(ppFaltou(w,d,a.id)){ const fv = ppIsMens(a) ? 0 : ppNum(w.faltas[d][a.id]); faltasPagas++; valFaltas += fv; devido += fv; }
@@ -107,9 +141,13 @@ function renderPersonal(){
   const cur = ppCurWeek();
   if(!PP.week) PP.week = cur;
   if(!PP.day || ppDayIdx(PP.day)<0) PP.day = ppTodayKey();
+  if(!ppAberto(PP.week, PP.day)) PP.day = (ppDiasAbertos(PP.week)[0] || PP_DIAS[0])[0];
   const t = ppTotais(PP.week);
-  const quando = PP.week===cur ? 'Esta semana' : PP.week<cur ? 'Semana passada' : 'Próxima semana';
+  const fe = ppFesta(PP.week);
   const longe = Math.abs(ppParse(PP.week)-ppParse(cur)) > 8*864e5;
+  let quando = PP.week===cur ? 'Esta semana' : PP.week<cur ? 'Semana passada' : 'Próxima semana';
+  if(longe) quando = PP.week<cur ? 'Semana anterior' : 'Semana futura';
+  if(fe) quando = fe.nome + (PP.week===cur ? ' · esta semana' : '') + ' · grade de festas';
   const atMin = ppYmd(ppAdd(ppParse(PP.week),-7)) < PP_MIN_WEEK;
   const tabs = [['dia','Dia'],['grade','Grade completa'],['alunos','Alunos'],['hist','Histórico']];
   let h = `
@@ -118,7 +156,7 @@ function renderPersonal(){
         <div><div class="section-title" style="margin-bottom:4px;">Controle semanal</div><h2 class="pp-title">Alunos de personal</h2></div>
         <div class="pp-week" role="group" aria-label="Semana">
           <button class="pp-wbtn" data-pp="semana" data-n="-1" aria-label="Semana anterior" ${atMin?'disabled':''}>‹</button>
-          <div class="pp-wlbl">${ppEsc(ppWeekLabel(PP.week))}<small>${longe ? (PP.week<cur?'Semana anterior':'Semana futura') : quando}</small></div>
+          <div class="pp-wlbl">${ppEsc(ppWeekLabel(PP.week))}<small>${ppEsc(quando)}</small></div>
           <button class="pp-wbtn" data-pp="semana" data-n="1" aria-label="Próxima semana">›</button>
           ${PP.week!==cur ? `<button class="pp-ghost" data-pp="hoje">Ir para esta semana</button>` : ''}
         </div>
@@ -139,8 +177,10 @@ function renderPersonal(){
 }
 
 function ppRow(a, d, w, e){
-  const on = ppTrained(w,d,a.id), fal = !on && ppFaltou(w,d,a.id), p = ppPrice(a,d), mens = ppIsMens(a), free = ppSemCobranca(a);
-  const tag = e && e.fromOther ? `<span class="pp-blue">veio de ${ppEsc(ppDName(e.from))}</span> · ` : e && e.timeChanged ? `<span class="pp-blue">horário trocado</span> · ` : '';
+  const on = ppTrained(w,d,a.id), fal = !on && ppFaltou(w,d,a.id), p = ppPrice(a,d,w.id), mens = ppIsMens(a), free = ppSemCobranca(a, w.id);
+  const fe = !!ppFesta(w.id), added = !!(e && e.added);
+  /* nas semanas de festas a troca aparece como horário normal */
+  const tag = added ? `<span class="pp-blue">adicionado nesta semana</span> · ` : fe ? '' : e && e.fromOther ? `<span class="pp-blue">veio de ${ppEsc(ppDName(e.from))}</span> · ` : e && e.timeChanged ? `<span class="pp-blue">horário trocado</span> · ` : '';
   const c = ppCalc(a, PP.week), tot = ppBefore(a, PP.week) + c.saldo;
   const st = mens ? `<span class="pp-ok">mensalista · pago</span>` : free ? `<span>sem cobrança</span>`
     : tot < -0.005 ? `<span class="pp-warn">falta ${money(-tot)}</span>` : c.pago > 0 ? `<span class="pp-ok">pagou ${money(c.pago)}</span>` : `<span>em dia</span>`;
@@ -150,26 +190,33 @@ function ppRow(a, d, w, e){
     <button class="pp-chk ${on?'on':fal?'fal':''}" data-pp="treino" data-id="${ppEsc(a.id)}" data-d="${d}" aria-label="${ppEsc(a.nome)}: ${estado}. Toque para mudar." title="Treinou, falta paga ou não marcado">${PP_CHECK}<span class="pp-f" aria-hidden="true">F</span></button>
     <div class="pp-who"><b>${ppEsc(a.nome)}${mens?' <span class="pp-m" title="Mensalista">M</span>':''}</b><small>${tag}${fal?'<span class="pp-warn">falta paga</span> · ':''}${valor}${st}</small></div>
     ${e ? `<button class="pp-mv" data-pp="mover" data-id="${ppEsc(a.id)}" data-from="${e.from}" aria-label="Trocar dia ou horário de ${ppEsc(a.nome)}" title="Trocar dia ou horário só nesta semana">⇄</button>` : ''}
+    ${e && (fe || added) ? `<button class="pp-mv pp-x" data-pp="tirar" data-id="${ppEsc(a.id)}" data-from="${e.from}" aria-label="Tirar ${ppEsc(a.nome)} deste horário nesta semana" title="Tirar deste horário só nesta semana">×</button>` : ''}
     ${mens || free ? '' : `<button class="pp-pay" data-pp="pagar" data-id="${ppEsc(a.id)}" aria-label="Registrar pagamento de ${ppEsc(a.nome)}">Pagar</button>`}
   </div>`;
 }
 
 function ppRenderDia(){
   const w = ppWk(PP.week), mon = ppParse(PP.week), cur = ppCurWeek(), hoje = ppTodayKey(), g = new Date().getDay();
-  let h = '<div class="pp-days" role="tablist" aria-label="Dia da semana">';
-  PP_DIAS.forEach(([k,ab],i)=>{
-    const n = ppSlotsOn(k,w).length;
+  const fe = !!ppFesta(PP.week), abertos = ppDiasAbertos(PP.week);
+  let h = `<div class="pp-days" role="tablist" aria-label="Dia da semana" style="grid-template-columns:repeat(${abertos.length},minmax(0,1fr))">`;
+  abertos.forEach(([k,ab])=>{
+    const i = ppDayIdx(k), n = ppSlotsOn(k,w).length;
     const isT = PP.week===cur && k===hoje && g>=1 && g<=5;
     h += `<button data-pp="dia" data-d="${k}" class="${k===PP.day?'on':''}${isT?' today':''}" role="tab" aria-selected="${k===PP.day}"><b>${ab}</b><small>${ppAdd(mon,i).getDate()}${n?' · '+n:''}</small></button>`;
   });
   h += '</div>';
-  const d = PP.day, di = ppDayIdx(d);
+  if(fe){
+    const lims = abertos.filter(([k])=>ppLimite(PP.week,k)).map(([k,ab])=>ab+' só até '+ppLimite(PP.week,k).replace(':00','h'));
+    const fech = PP_DIAS.filter(([k])=>!ppAberto(PP.week,k)).map(x=>x[1]);
+    h += `<p class="pp-legend pp-festa">${ppEsc(['Grade de festas', lims.join(' · '), fech.length ? 'sem aula: '+fech.join(', ') : ''].filter(Boolean).join(' · '))}</p>`;
+  }
+  const d = PP.day, di = ppDayIdx(d), lim = ppLimite(PP.week, d);
   const sched = ppSlotsOn(d,w);
-  const inGrade = a => !!ppGrade(a,d);
+  const inGrade = a => { const gg = ppGrade(a,d,w.id); return !!gg && (!!ppMove(w,a.id,d) || ppDentro(w.id,d,gg.h||'')); };
   const extras = ppAtivos().filter(a=>!inGrade(a) && (ppTrained(w,d,a.id) || ppFaltou(w,d,a.id)));
   const done = sched.filter(e=>ppTrained(w,e.from,e.a.id)).length + extras.filter(a=>ppTrained(w,d,a.id)).length;
-  h += `<div class="pp-dayhead"><div><h3>${PP_DIAS[di][2]}, ${ppEsc(ppFmtD(ppAdd(mon,di)))}</h3><span class="pp-sub">${done} de ${sched.length+extras.length} treinaram</span></div>${sched.length?'<button class="pp-ghost" data-pp="todos">Marcar todos como treinou</button>':''}</div>
-    <p class="pp-legend">Toque no quadrado: <b class="pp-ok">verde</b> = treinou · <b class="pp-warn">F</b> = falta paga (cobra o dia, não conta treino) · toque de novo para desmarcar.</p>`;
+  h += `<div class="pp-dayhead"><div><h3>${PP_DIAS[di][2]}, ${ppEsc(ppFmtD(ppAdd(mon,di)))}${lim?' · até '+ppEsc(lim.replace(':00','h')):''}</h3><span class="pp-sub">${done} de ${sched.length+extras.length} treinaram</span></div><div class="pp-dayacts"><button class="pp-ghost" data-pp="add">+ Adicionar aluno</button>${sched.length?'<button class="pp-ghost" data-pp="todos">Marcar todos como treinou</button>':''}</div></div>
+    <p class="pp-legend">Toque no quadrado: <b class="pp-ok">verde</b> = treinou · <b class="pp-warn">F</b> = falta paga (cobra o dia, não conta treino) · toque de novo para desmarcar.${fe?' × tira o aluno do horário só nesta semana.':''}</p>`;
   if(!sched.length && !extras.length) h += '<p class="pp-empty">Ninguém na grade neste dia.</p>';
   let last = null;
   for(const e of sched){
@@ -181,7 +228,10 @@ function ppRenderDia(){
   if(extras.length){ h += '<div class="pp-slot"><h4>Aula extra</h4>' + extras.map(a=>ppRow(a,d,w,null)).join('') + '</div>'; }
   const away = ppAwayFrom(d,w);
   if(away.length){
-    h += '<div class="pp-slot"><h4>Trocaram para outro dia</h4>' + away.map(x=>`<div class="pp-row away"><div class="pp-who"><b>${ppEsc(x.a.nome)}</b><small>aula passou para ${ppEsc(ppDName(x.m.para))}${x.m.h?' às '+ppEsc(x.m.h):''}</small></div><button class="pp-ghost" data-pp="desfazermv" data-id="${ppEsc(x.a.id)}" data-from="${d}">Desfazer troca</button></div>`).join('') + '</div>';
+    h += `<div class="pp-slot"><h4>${fe?'Fora deste dia nesta semana':'Trocaram para outro dia'}</h4>` + away.map(x=>{
+      const tirado = ppDayIdx(x.m.para)<0;
+      return `<div class="pp-row away"><div class="pp-who"><b>${ppEsc(x.a.nome)}</b><small>${tirado ? 'tirado deste horário nesta semana' : 'aula passou para '+ppEsc(ppDName(x.m.para))+(x.m.h?' às '+ppEsc(x.m.h):'')}</small></div><button class="pp-ghost" data-pp="desfazermv" data-id="${ppEsc(x.a.id)}" data-from="${d}">${fe||tirado?'Voltar':'Desfazer troca'}</button></div>`;
+    }).join('') + '</div>';
   }
   const here = new Set(sched.map(e=>e.a.id));
   const others = ppAtivos().filter(a=>!inGrade(a) && !here.has(a.id) && !ppTrained(w,d,a.id) && !ppFaltou(w,d,a.id));
@@ -192,21 +242,22 @@ function ppRenderDia(){
 }
 
 function ppRenderGrade(){
-  const w = ppWk(PP.week), mon = ppParse(PP.week);
+  const w = ppWk(PP.week), mon = ppParse(PP.week), fe = !!ppFesta(PP.week), cols = ppDiasAbertos(PP.week);
   const cells = {}, hrs = new Set();
-  PP_DIAS.forEach(([k])=>{ for(const e of ppSlotsOn(k,w)){ const hr = e.h || 'Sem horário'; hrs.add(hr); const c = cells[k] = cells[k] || {}; (c[hr] = c[hr] || []).push(e); } });
+  cols.forEach(([k])=>{ for(const e of ppSlotsOn(k,w)){ const hr = e.h || 'Sem horário'; hrs.add(hr); const c = cells[k] = cells[k] || {}; (c[hr] = c[hr] || []).push(e); } });
   const rows = [...hrs].sort((a,b)=>a==='Sem horário'?1:b==='Sem horário'?-1:a.localeCompare(b));
-  let h = `<p class="pp-legend"><b class="pp-ok">✓ treinou</b> · <b class="pp-warn">F falta paga</b> · <b class="pp-blue">⇄ aula trocada nesta semana</b> · M = mensalista. Toque no dia para marcar.</p>`;
+  let h = `<p class="pp-legend">${fe?'<b class="pp-festa">Grade de festas.</b> ':''}<b class="pp-ok">✓ treinou</b> · <b class="pp-warn">F falta paga</b>${fe?'':' · <b class="pp-blue">⇄ aula trocada nesta semana</b>'} · M = mensalista · + = adicionado nesta semana. Toque no dia para marcar.</p>
+    <div class="pp-tools" style="margin:10px 0 0;"><button class="pp-ghost" data-pp="add">+ Adicionar aluno</button></div>`;
   if(!rows.length) return h + '<p class="pp-empty">Ninguém na grade nesta semana.</p>';
-  h += `<div class="pp-grid"><table><thead><tr><th class="pp-hcol"><span class="pp-sr">Horário</span></th>${PP_DIAS.map(([k,ab],i)=>`<th><button data-pp="godia" data-d="${k}">${ab}<small>${ppAdd(mon,i).getDate()}</small></button></th>`).join('')}</tr></thead><tbody>`;
+  h += `<div class="pp-grid"><table><thead><tr><th class="pp-hcol"><span class="pp-sr">Horário</span></th>${cols.map(([k,ab])=>`<th><button data-pp="godia" data-d="${k}">${ab}<small>${ppAdd(mon,ppDayIdx(k)).getDate()}</small></button></th>`).join('')}</tr></thead><tbody>`;
   for(const r of rows){
-    h += `<tr><th scope="row" class="pp-h">${ppEsc(r)}</th>` + PP_DIAS.map(([k])=>{
+    h += `<tr><th scope="row" class="pp-h">${ppEsc(r)}</th>` + cols.map(([k])=>{
       const list = (cells[k] && cells[k][r]) || [];
       if(!list.length) return '<td class="vz"></td>';
       return '<td>' + list.map(e=>{
-        const cl = ppTrained(w,e.from,e.a.id) ? 'ok' : ppFaltou(w,e.from,e.a.id) ? 'fal' : (e.fromOther||e.timeChanged) ? 'mv' : '';
+        const cl = ppTrained(w,e.from,e.a.id) ? 'ok' : ppFaltou(w,e.from,e.a.id) ? 'fal' : !fe && (e.fromOther||e.timeChanged) ? 'mv' : '';
         const sim = cl==='ok' ? '<span class="pp-sim" aria-label="treinou">✓</span>' : cl==='fal' ? '<span class="pp-sim" aria-label="falta paga">F</span>' : cl==='mv' ? '<span class="pp-sim" aria-label="aula trocada">⇄</span>' : '';
-        return `<span class="pp-n ${cl}">${sim}${ppEsc(e.a.nome)}${ppIsMens(e.a)?' <small>M</small>':''}</span>`;
+        return `<span class="pp-n ${cl}">${sim}${ppEsc(e.a.nome)}${ppIsMens(e.a)?' <small>M</small>':''}${e.added?' <small title="adicionado nesta semana">+</small>':''}</span>`;
       }).join('') + '</td>';
     }).join('') + '</tr>';
   }
@@ -219,8 +270,9 @@ function ppStatus(saldo){
 }
 function ppCard(a, archived){
   const w = ppWk(PP.week), c = ppCalc(a, PP.week), prev = ppBefore(a, PP.week), tot = prev + c.saldo, [cls,txt] = ppStatus(tot);
-  const mens = ppIsMens(a), free = mens || ppSemCobranca(a);
-  const dias = PP_DIAS.filter(([k])=>ppGrade(a,k)).map(([k,ab])=>ab+' '+(a.horarios[k].h||'')+(a.horarios[k].v!=null && a.horarios[k].v!=='' ? ' ('+money(a.horarios[k].v)+')' : '')).join(' · ');
+  const mens = ppIsMens(a), free = mens || ppSemCobranca(a, PP.week);
+  const hg = ppHG(a, PP.week);
+  const dias = PP_DIAS.filter(([k])=>hg[k] && ppAberto(PP.week,k)).map(([k,ab])=>ab+' '+(hg[k].h||'')+(hg[k].v!=null && hg[k].v!=='' ? ' ('+money(hg[k].v)+')' : '')).join(' · ');
   const pct = c.previsto>0 ? Math.min(100, Math.round(c.pago/c.previsto*100)) : 0;
   const mv = ppMovesText(a, w);
   const selo = mens ? '<span class="pp-st ok">Mensalista · pago</span>' : free ? '<span class="pp-st zero">Sem cobrança</span>' : `<span class="pp-st ${cls}">${ppEsc(txt)}</span>`;
@@ -324,6 +376,7 @@ function ppEnsureUi(){
     <label class="field-label" for="pp-edvalor">Valor por aula (R$)</label><input class="input" type="number" id="pp-edvalor" min="0" step="1" inputmode="decimal" required>
     <label class="pp-opt" style="margin-bottom:16px;"><input type="checkbox" id="pp-edmens"><b>Mensalista (já pagou, não cobra aqui)</b></label>
     <span class="field-label">Dias e horários (valor do dia só se for diferente)</span>
+    <p class="pp-legend pp-festa" id="pp-ednota" hidden style="margin:0 0 8px;"></p>
     <div id="pp-eddias"></div>
     <div class="modal-actions" style="margin-top:16px;"><button type="button" class="btn btn-danger" id="pp-edarch">Arquivar</button><button type="button" class="btn btn-secondary" data-ppclose>Cancelar</button><button class="btn btn-primary" type="submit">Salvar</button></div>
   </form></dialog>
@@ -333,6 +386,15 @@ function ppEnsureUi(){
     <label class="field-label" for="pp-mvh">Horário</label><input class="input" type="time" id="pp-mvh">
     <p class="modal-sub" style="margin:0 0 14px;">Vale só para esta semana. A grade fixa e o valor da aula não mudam.</p>
     <div class="modal-actions"><button type="button" class="btn btn-danger" id="pp-mvreset">Voltar ao normal</button><button type="button" class="btn btn-secondary" data-ppclose>Cancelar</button><button class="btn btn-primary" type="submit">Salvar troca</button></div>
+  </form></dialog>
+  <dialog class="pp-dlg" id="pp-dadd" aria-labelledby="pp-addt"><form method="dialog" id="pp-fadd">
+    <h3 id="pp-addt">Adicionar aluno</h3>
+    <p class="modal-sub">Vale só para esta semana. O cadastro e o horário fixo não mudam. A lista traz todos os alunos ativos que ainda não têm aula nesse dia, inclusive quem foi tirado com ×.</p>
+    <label class="field-label" for="pp-adddia">Dia</label><select class="input" id="pp-adddia"></select>
+    <label class="field-label" for="pp-addal">Aluno</label><select class="input" id="pp-addal"></select>
+    <label class="field-label" for="pp-addh">Horário</label><input class="input" type="time" id="pp-addh" required>
+    <p class="modal-sub" id="pp-addinfo" style="margin:0 0 14px;"></p>
+    <div class="modal-actions"><button type="button" class="btn btn-secondary" data-ppclose>Cancelar</button><button class="btn btn-primary" type="submit">Adicionar</button></div>
   </form></dialog>
   <div class="pp-toast" id="pp-toast" role="status" aria-live="polite" hidden><span id="pp-toast-t"></span><button type="button" id="pp-toast-u" hidden>Desfazer</button></div>`);
 
@@ -348,7 +410,7 @@ function ppEnsureUi(){
     if(!(valor>0)){ document.getElementById('pp-payoutro').focus(); return; }
     const dia = document.getElementById('pp-paydia').value, wid = PP.week, aluno = ppPayFor;
     const pid = 'p'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
-    const p = {aluno, valor, tipo:t, dia, data:ppYmd(ppAdd(ppParse(wid), ppDayIdx(dia))), em:new Date().toISOString()};
+    const p = {aluno, valor, tipo:t, dia, data:ppYmd(ppAdd(ppParse(wid), dia==='sab' ? 5 : ppDayIdx(dia))), em:new Date().toISOString()};
     document.getElementById('pp-dpay').close();
     ppWeekWrite(wid, {['pagamentos/'+pid]:p}, 'Pagamento de '+money(valor)+' salvo.', ()=>ppWeekWrite(wid, {['pagamentos/'+pid+'/apagado']:true}, 'Pagamento desfeito.'));
   });
@@ -358,7 +420,9 @@ function ppEnsureUi(){
     e.preventDefault(); if(!ppMvFor) return;
     const {id, f} = ppMvFor, a = ppAluno(id), wid = PP.week;
     const para = document.getElementById('pp-mvdia').value, h = document.getElementById('pp-mvh').value;
-    const val = (para===f && h===(a.horarios[f].h||'')) ? null : {para, h};
+    const g = ppGrade(a,f,wid) || {};
+    const val = (para===f && h===(g.h||'')) ? null : {para, h};
+    if(val && !ppDentro(wid,para,h)){ ppToast('Nesse dia a aula vai só até '+ppLimite(wid,para)+'. Escolha um horário antes.'); return; }
     document.getElementById('pp-dmv').close();
     ppWeekWrite(wid, {[`mudancas/${id}/${f}`]:val}, val ? `${a.nome}: aula de ${ppDName(f)} passou para ${ppDName(para)}${h?' às '+h:''}.` : 'Aula de volta ao horário normal.');
   });
@@ -377,8 +441,9 @@ function ppEnsureUi(){
     e.preventDefault();
     const nome = document.getElementById('pp-ednome').value.trim(); if(!nome) return;
     const old = ppEdId ? (ppData().alunos[ppEdId] || {}) : {};
+    const wid = PP.week, fe = ppFesta(wid);
     const horarios = {};
-    if(old.horarios && old.horarios.sab) horarios.sab = old.horarios.sab; // não apaga dados antigos de sábado
+    if(!fe && old.horarios && old.horarios.sab) horarios.sab = old.horarios.sab; // não apaga dados antigos de sábado
     PP_DIAS.forEach(([k])=>{
       if(document.querySelector(`#pp-eddias [data-k="${k}"]`).checked){
         const h = document.querySelector(`#pp-eddias [data-h="${k}"]`).value, v = document.querySelector(`#pp-eddias [data-v="${k}"]`).value;
@@ -387,9 +452,13 @@ function ppEnsureUi(){
     });
     let id = ppEdId;
     if(!id){ id = ppSlug(nome); let i = 2; const base = id; while(ppData().alunos[id]) id = base+'-'+i++; }
-    const novo = Object.assign({}, old, {nome, valor:ppNum(document.getElementById('pp-edvalor').value), mensalista:document.getElementById('pp-edmens').checked, horarios, ativo: old.ativo===false ? false : true});
+    const novo = Object.assign({}, old, {nome, valor:ppNum(document.getElementById('pp-edvalor').value), mensalista:document.getElementById('pp-edmens').checked, horarios: fe ? (old.horarios||{}) : horarios, ativo: old.ativo===false ? false : true});
     document.getElementById('pp-ded').close();
-    ppWrite('alunos', {[id]:novo}, nome+' salvo.');
+    if(fe){
+      /* semana de festas: os dias e horários vão só para a grade desta semana; o horário normal não muda */
+      const gh = {}; PP_DIAS.forEach(([k])=>{ gh[k] = horarios[k] || null; });
+      ppWrite('alunos', {[id]:novo}).then(()=>ppWeekWrite(wid, {['grade/'+id]:gh}, nome+' salvo na '+fe.nome+'.'));
+    } else ppWrite('alunos', {[id]:novo}, nome+' salvo.');
   });
   document.getElementById('pp-edarch').addEventListener('click', ()=>{
     const b = document.getElementById('pp-edarch');
@@ -398,9 +467,60 @@ function ppEnsureUi(){
     document.getElementById('pp-ded').close();
     if(a) ppWrite('alunos/'+id, {ativo:false}, a.nome+' arquivado. O histórico fica guardado.', ()=>ppWrite('alunos/'+id, {ativo:true}, a.nome+' reativado.'));
   });
+
+  /* adicionar aluno num dia/horário só nesta semana */
+  document.getElementById('pp-adddia').addEventListener('change', ppAddOpts);
+  document.getElementById('pp-addal').addEventListener('change', ppAddInfo);
+  document.getElementById('pp-fadd').addEventListener('submit', e=>{
+    e.preventDefault();
+    const id = document.getElementById('pp-addal').value, d = document.getElementById('pp-adddia').value, h = document.getElementById('pp-addh').value;
+    const a = ppAluno(id), wid = PP.week;
+    if(!a) return;
+    if(!h){ document.getElementById('pp-addh').focus(); return; }
+    if(!ppLivreNoDia(a,d)){ ppToast(a.nome+' já tem aula nesse dia.'); return; }
+    if(!ppDentro(wid,d,h)){ ppToast('Nesse dia a aula vai só até '+ppLimite(wid,d)+'. Escolha um horário antes.'); return; }
+    document.getElementById('pp-dadd').close();
+    const g = ppGrade(a,d,wid), msg = `${a.nome} entrou em ${ppDName(d)} às ${h} nesta semana.`;
+    if(g && !g.add){ // já tinha esse dia na grade (foi tirado com × ou estava fora do horário): volta pela troca
+      const old = (ppWk(wid).mudancas[id] || {})[d] || null;
+      ppWeekWrite(wid, {[`mudancas/${id}/${d}`]:{para:d, h}}, msg, ()=>ppWeekWrite(wid, {[`mudancas/${id}/${d}`]:old}));
+    } else {
+      ppWeekWrite(wid, {[`adicionadas/${id}/${d}`]:{h}}, msg, ()=>ppWeekWrite(wid, {[`adicionadas/${id}/${d}`]:null}));
+    }
+  });
+}
+/* pode entrar no dia quem não tem aula nele nesta semana: sem horário no dia, tirado com × ou fora do limite do dia.
+   Quem trocou a aula deste dia para outro dia fica de fora (o treino fica guardado neste dia). */
+function ppLivreNoDia(a, d){
+  const w = ppWk(PP.week);
+  if(ppSlotsOn(d,w).some(e=>e.a.id===a.id)) return false;
+  const m = ppMove(w,a.id,d);
+  return !(ppGrade(a,d,w.id) && m && m.para!=='cancelada' && m.para!==d);
+}
+function ppAddOpts(){
+  const d = document.getElementById('pp-adddia').value, sel = document.getElementById('pp-addal'), cur = sel.value;
+  const list = ppAtivos().filter(a=>ppLivreNoDia(a,d));
+  sel.innerHTML = list.length ? list.map(a=>`<option value="${ppEsc(a.id)}"${a.id===cur?' selected':''}>${ppEsc(a.nome)}</option>`).join('') : '<option value="">Todos já têm aula neste dia</option>';
+  ppAddInfo();
+}
+function ppAddInfo(){
+  const a = ppAluno(document.getElementById('pp-addal').value);
+  document.getElementById('pp-addinfo').textContent = !a ? '' : ppIsMens(a) ? 'Mensalista: já está pago, não entra no esperado.' : 'Conta no esperado da semana: '+money(ppNum(a.valor))+' (valor da aula).';
+}
+function ppOpenAdd(){
+  const wid = PP.week;
+  document.getElementById('pp-adddia').innerHTML = ppDiasAbertos(wid).map(([k,,n])=>`<option value="${k}"${k===PP.day?' selected':''}>${n}, ${ppEsc(ppFmtD(ppAdd(ppParse(wid),ppDayIdx(k))))}${ppLimite(wid,k)?' (até '+ppLimite(wid,k)+')':''}</option>`).join('');
+  document.getElementById('pp-addal').innerHTML = '';
+  document.getElementById('pp-addh').value = '';
+  ppAddOpts();
+  document.getElementById('pp-dadd').showModal();
 }
 const ppSlug = s => String(s).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,40) || 'aluno';
-function ppDayOptions(sel, wid){ return PP_DIAS.map(([k,,n],i)=>`<option value="${k}"${k===sel?' selected':''}>${n}, ${ppEsc(ppFmtD(ppAdd(ppParse(wid),i)))}</option>`).join(''); }
+/* dias para escolher: só os dias com aula na semana; o pagamento aceita também o sábado */
+function ppDayOptions(sel, wid, comSabado){
+  const dias = ppDiasAbertos(wid).concat(comSabado ? [['sab','Sáb','Sábado']] : []);
+  return dias.map(([k,,n])=>`<option value="${k}"${k===sel?' selected':''}>${n}, ${ppEsc(ppFmtD(ppAdd(ppParse(wid),k==='sab'?5:ppDayIdx(k))))}</option>`).join('');
+}
 
 let ppPayFor = null;
 function ppOpenPay(id){
@@ -415,16 +535,16 @@ function ppOpenPay(id){
     <label class="pp-opt"><input type="radio" name="pp-pt" value="outro"><b>Outro valor</b><input type="number" class="input" id="pp-payoutro" min="0" step="1" inputmode="decimal" placeholder="R$" aria-label="Outro valor em reais"></label>`;
   box.dataset.aula = aula; box.dataset.semana = semana;
   document.getElementById('pp-payoutro').addEventListener('focus', ()=>{ document.querySelector('input[name=pp-pt][value=outro]').checked = true; });
-  document.getElementById('pp-paydia').innerHTML = ppDayOptions(PP.day, PP.week);
+  document.getElementById('pp-paydia').innerHTML = ppDayOptions(PP.day, PP.week, true);
   document.getElementById('pp-dpay').showModal();
 }
 let ppMvFor = null;
 function ppOpenMv(id, f){
   const a = ppAluno(id); if(!a || !ppGrade(a,f)) return; ppMvFor = {id, f};
-  const m = ppMove(ppWk(PP.week), id, f), g = a.horarios[f];
+  const m = ppMove(ppWk(PP.week), id, f), g = ppGrade(a,f);
   document.getElementById('pp-mvt').textContent = a.nome;
   document.getElementById('pp-mvs').textContent = 'Aula da grade: '+ppDName(f)+(g.h?' às '+g.h:'')+' · '+money(ppPrice(a,f));
-  document.getElementById('pp-mvdia').innerHTML = ppDayOptions(m ? m.para : f, PP.week);
+  document.getElementById('pp-mvdia').innerHTML = ppDayOptions(m && ppDayIdx(m.para)>=0 ? m.para : f, PP.week);
   document.getElementById('pp-mvh').value = (m && m.h) || g.h || '';
   document.getElementById('pp-mvreset').hidden = !m;
   document.getElementById('pp-dmv').showModal();
@@ -432,14 +552,17 @@ function ppOpenMv(id, f){
 let ppEdId = null;
 function ppOpenEd(id){
   ppEdId = id || null;
-  const a = id ? ppAluno(id) : {nome:'', valor:70, horarios:{}};
+  const a0 = id ? ppAluno(id) : {nome:'', valor:70, horarios:{}};
+  const a = Object.assign({}, a0, {horarios: id ? ppHB(a0, PP.week) : {}});
+  const fe = ppFesta(PP.week), nota = document.getElementById('pp-ednota');
+  nota.hidden = !fe; nota.textContent = fe ? 'Os dias e horários abaixo valem só para a '+fe.nome+'. O horário normal não muda.' : '';
   document.getElementById('pp-edt').textContent = id ? 'Editar aluno' : 'Novo aluno de personal';
   document.getElementById('pp-ednome').value = a.nome || '';
   document.getElementById('pp-edvalor').value = a.valor ?? '';
   document.getElementById('pp-edmens').checked = ppIsMens(a);
   const b = document.getElementById('pp-edarch'); b.hidden = !id; b.textContent = 'Arquivar'; b.dataset.sure = '';
   document.getElementById('pp-eddias').innerHTML = PP_DIAS.map(([k,,n])=>{
-    const h = ppGrade(a,k);
+    const h = a.horarios[k] || null;
     return `<div class="pp-drow"><label><input type="checkbox" data-k="${k}"${h?' checked':''}>${n.slice(0,3)}</label><input class="input" type="time" data-h="${k}" value="${ppEsc(h&&h.h||'')}" aria-label="Horário na ${n}"><input class="input" type="number" data-v="${k}" min="0" step="1" inputmode="decimal" placeholder="Valor padrão" value="${ppEsc(h&&h.v!=null?h.v:'')}" aria-label="Valor na ${n}"></div>`;
   }).join('');
   document.getElementById('pp-ded').showModal();
@@ -477,7 +600,21 @@ document.addEventListener('click', e=>{
   }
   else if(act==='extra'){ const v = document.getElementById('pp-exsel').value; if(!v) return; const a = ppAluno(v); ppWeekWrite(PP.week, {[`treinos/${PP.day}/${v}`]: ppIsMens(a) ? 0 : ppNum(a.valor)}, `${a.nome}: aula extra marcada.`); }
   else if(act==='mover') ppOpenMv(id, t.dataset.from);
-  else if(act==='desfazermv') ppWeekWrite(PP.week, {[`mudancas/${id}/${t.dataset.from}`]:null}, 'Troca desfeita.');
+  else if(act==='desfazermv'){ // "Voltar": desfaz a troca ou o ×; se o × tirou um horário trocado, volta a troca de antes
+    const wid = PP.week, f = t.dataset.from, m = ppMove(ppWk(wid), id, f);
+    const back = m && m.para==='cancelada' && m.antes && m.antes.para ? m.antes : null;
+    ppWeekWrite(wid, {[`mudancas/${id}/${f}`]:back}, m && m.para==='cancelada' ? 'Aluno de volta ao horário.' : 'Troca desfeita.', m ? ()=>ppWeekWrite(wid, {[`mudancas/${id}/${f}`]:m}) : null);
+  }
+  else if(act==='add') ppOpenAdd();
+  else if(act==='tirar'){
+    const a = ppAluno(id), wid = PP.week, f = t.dataset.from, g = ppGrade(a,f,wid); if(!a || !g) return;
+    if(g.add){ // adicionado só nesta semana: sai da lista
+      ppWeekWrite(wid, {[`adicionadas/${id}/${f}`]:null, [`mudancas/${id}/${f}`]:null}, `${a.nome} saiu de ${ppDName(f)} nesta semana.`, ()=>ppWeekWrite(wid, {[`adicionadas/${id}/${f}`]:{h:g.h||''}}));
+    } else {
+      const old = (ppWk(wid).mudancas[id] || {})[f] || null;
+      ppWeekWrite(wid, {[`mudancas/${id}/${f}`]:{para:'cancelada', h:'', antes:old}}, `${a.nome} saiu deste horário nesta semana.`, ()=>ppWeekWrite(wid, {[`mudancas/${id}/${f}`]:old}));
+    }
+  }
   else if(act==='pagar') ppOpenPay(id);
   else if(act==='rmpay'){ const pid = t.dataset.pid, wid = PP.week; ppWeekWrite(wid, {[`pagamentos/${pid}/apagado`]:true}, 'Pagamento apagado.', ()=>ppWeekWrite(wid, {[`pagamentos/${pid}/apagado`]:false})); }
   else if(act==='editar') ppOpenEd(id);
@@ -543,6 +680,10 @@ const PP_CSS = `
 .pp-m{display:inline-block;font-size:10.5px;font-weight:700;color:var(--green);background:var(--green-dim);border-radius:6px;padding:1px 6px;vertical-align:2px;}
 .pp-mv{width:44px;height:44px;flex:none;border-radius:var(--radius-sm);background:var(--surface-2);border:1.5px solid var(--border);color:var(--text-soft);font-size:18px;}
 .pp-mv:hover{color:var(--text);background:var(--surface-3);}
+.pp-x{font-size:22px;}
+.pp-x:hover{color:var(--red);}
+.pp-festa{color:#9DB0FF;}
+.pp-dayacts{display:flex;gap:8px;flex-wrap:wrap;}
 .pp-pay{min-height:44px;padding:0 16px;border-radius:var(--radius-sm);background:#3651e0;color:#fff;font-weight:600;font-size:14px;flex:none;}
 .pp-pay:hover{background:#2b44c4;}
 dialog.pp-dlg .btn-primary{background:#3651e0;}
@@ -614,7 +755,10 @@ dialog.pp-dlg h3{font-size:20px;margin-bottom:4px;}
 .pp-toast button{background:transparent;color:#9DB0FF;font-weight:700;min-height:40px;padding:0 10px;font-size:14px;}
 .pp button:focus-visible,.pp-dlg button:focus-visible,.pp-toast button:focus-visible{outline:2px solid var(--blue);outline-offset:2px;}
 @media(max-width:600px){
-  .pp-row{gap:8px;padding:8px;}
+  .pp-row{gap:6px;padding:8px;}
+  .pp-mv{width:38px;}
+  .pp-dayacts{width:100%;}
+  .pp-dayacts .pp-ghost{flex:1;padding:0 10px;}
   .pp-pay{padding:0 12px;}
 
   .pp-hist button{grid-template-columns:minmax(0,1fr) minmax(0,1fr);}
